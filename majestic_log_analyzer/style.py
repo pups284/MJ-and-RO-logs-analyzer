@@ -73,6 +73,8 @@ DARK_TOKENS = {
     "code_text": "#D9DCE1",
     "code_selection_bg": "#4A3A1A",
     "code_selection_text": "#FFD479",
+    "code_user_selection_bg": "#245A91",
+    "code_user_selection_text": "#FFFFFF",
     "radius_sm": f"{RADIUS['sm']}px",
     "radius_md": f"{RADIUS['md']}px",
     "radius_lg": f"{RADIUS['lg']}px",
@@ -119,6 +121,8 @@ LIGHT_TOKENS = {
     "code_text": "#2A2E34",
     "code_selection_bg": "#FEF08A",
     "code_selection_text": "#854D0E",
+    "code_user_selection_bg": "#2563A6",
+    "code_user_selection_text": "#FFFFFF",
     "radius_sm": f"{RADIUS['sm']}px",
     "radius_md": f"{RADIUS['md']}px",
     "radius_lg": f"{RADIUS['lg']}px",
@@ -635,8 +639,8 @@ QPlainTextEdit#FileViewerText {
     border: 1px solid $border;
     border-radius: $radius_md;
     padding: 8px;
-    selection-background-color: $code_selection_bg;
-    selection-color: $code_selection_text;
+    selection-background-color: $code_user_selection_bg;
+    selection-color: $code_user_selection_text;
 }
 QWidget#FindBar {
     background-color: $surface;
