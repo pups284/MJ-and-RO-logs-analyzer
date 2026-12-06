@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-from PySide6.QtCore import QEasingCurve, QPropertyAnimation, Qt, Signal
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QDialog, QFrame, QHBoxLayout, QLabel, QProgressBar, QPushButton, QVBoxLayout
 )
 
 from ..style import SPACE
-from .common import apply_shadow
 
 
 class TutorialPopup(QDialog):
@@ -17,7 +16,7 @@ class TutorialPopup(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint)
-        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setObjectName("TutorialPopup")
         self.setFixedWidth(368)
 
         self.layout = QVBoxLayout(self)
@@ -25,7 +24,6 @@ class TutorialPopup(QDialog):
 
         self.card = QFrame()
         self.card.setObjectName("TutorialCard")
-        apply_shadow(self.card, blur=42, offset=12, alpha=110)
 
         lay = QVBoxLayout(self.card)
         lay.setContentsMargins(SPACE["xl"], SPACE["xl"], SPACE["xl"], SPACE["xl"])
@@ -88,10 +86,9 @@ class TutorialPopup(QDialog):
         else:
             self.btn_next.setText("Далее")
 
-        animation = QPropertyAnimation(self, b"windowOpacity", self)
-        animation.setDuration(140)
-        animation.setStartValue(0.0)
-        animation.setEndValue(1.0)
-        animation.setEasingCurve(QEasingCurve.OutCubic)
-        animation.start()
-        self._fade_animation = animation
+        self.ensurePolished()
+        margins = self.card.contentsMargins() + self.card.layout().contentsMargins()
+        text_width = self.width() - margins.left() - margins.right()
+        self.lbl_text.setMinimumHeight(max(64, self.lbl_text.heightForWidth(text_width)))
+        self.layout.activate()
+        self.adjustSize()

@@ -1,20 +1,25 @@
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, QTimer, QPoint, QRect, QSize
-from PySide6.QtGui import QPainter, QColor, QPen
+from time import time
+
+from PySide6.QtCore import Qt, QTimer, QPoint, QRect, QSize, QUrl
+from PySide6.QtGui import QPainter, QColor, QDesktopServices, QPen
 from PySide6.QtWidgets import (
-    QApplication, QButtonGroup, QFrame, QHBoxLayout, QLabel, QMainWindow,
+    QApplication, QButtonGroup, QFrame, QGridLayout, QHBoxLayout, QLabel, QMainWindow, QMessageBox,
     QPushButton, QStatusBar, QTabWidget, QVBoxLayout, QWidget,
 )
 
+from ..bridge import is_image_name
 from ..models import LoadedFile
 from ..platform_win import apply_dark_title_bar
 from ..storage import load_notes, load_rules, load_ui, save_ui
 from ..style import DARK_STYLE, LIGHT_STYLE, SPACE, theme_tokens
+from ..updates import CHECK_INTERVAL, RELEASE_URL, UpdateCheck, is_newer, local_version
 from .analyze_tab import AnalyzeTab
 from .common import BrandMark, fade_in, make_icon, make_state_icon
 from .exceptions_tab import ExceptionsTab
 from .notes_tab import NotesTab
+from .photos_tab import PhotosTab
 from .rules_tab import RulesTab
 from .tutorial_dialog import TutorialPopup
 
@@ -71,6 +76,7 @@ class MainWindow(QMainWindow):
         ("Правила", "Условия, по которым анализатор ищет ошибки в логах."),
         ("Примечания", "Заметки к найденным ошибкам и их сигнатурам."),
         ("Исключения", "Ложные срабатывания, скрытые из основной таблицы."),
+        ("Фото GTA V", "Проверьте список файлов игры на снимках и скопируйте фото с отметками."),
     )
 
     NAV_SPECS = (
@@ -78,6 +84,7 @@ class MainWindow(QMainWindow):
         ("rules", "Правила", 1),
         ("notes", "Примечания", 2),
         ("exceptions", "Исключения", 3),
+        ("photo", "Фото GTA V", 4),
     )
 
     def __init__(self):
@@ -91,6 +98,9 @@ class MainWindow(QMainWindow):
 
         self._compact = None
         self.ui_settings = load_ui()
+        self.installed_version = local_version()
+        self.latest_version = self.ui_settings.get("latest_version", "")
+        self.update_checker: UpdateCheck | None = None
         self.current_theme = self.ui_settings.get("theme", "dark")
         app.setProperty("theme", self.current_theme)
 
@@ -118,6 +128,7 @@ class MainWindow(QMainWindow):
         self.rules_tab = RulesTab(self)
         self.notes_tab = NotesTab(self)
         self.exceptions_tab = ExceptionsTab(self)
+        self.photos_tab = PhotosTab(self)
 
         self.tabs = QTabWidget()
         self.tabs.setObjectName("MainTabs")
@@ -127,6 +138,7 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.rules_tab, "Правила")
         self.tabs.addTab(self.notes_tab, "Примечания")
         self.tabs.addTab(self.exceptions_tab, "Исключения")
+        self.tabs.addTab(self.photos_tab, "Фото GTA V")
 
         shell.addWidget(self._build_sidebar())
         shell.addWidget(self._build_content(), 1)
@@ -155,11 +167,27 @@ class MainWindow(QMainWindow):
             {"tab": 1, "widget": self.rules_tab.b_save, "title": "Сохранение и синхронизация", "text": "После изменения правил их нужно сохранить или обновить из GitHub."},
             {"tab": 2, "widget": self.notes_tab.list, "title": "Вкладка «Примечания»", "text": "Оставляйте заметки к найденным ошибкам, чтобы не забыть важные детали."},
             {"tab": 3, "widget": self.exceptions_tab.table, "title": "Вкладка «Исключения»", "text": "Сюда попадают ложные срабатывания, которые нужно скрыть из основной таблицы."},
+            {
+                "tab": 4,
+                "widget": self.photos_tab.load,
+                "title": "Загрузка фото GTA V",
+                "text": "Добавьте снимки списка файлов из Discord, загрузите с диска или перетащите в окно. "
+                        "Чтобы вставить изображение из буфера обмена, нажмите Ctrl+V на этой вкладке.",
+            },
+            {
+                "tab": 4,
+                "widget": self.photos_tab.copy,
+                "title": "Просмотр и копирование фото",
+                "text": "Выберите снимок слева. Красные рамки отмечают лишние файлы и архивы с неверным размером. "
+                        "Масштаб меняется через Ctrl+колесо мыши. Нажмите «Копировать фото», "
+                        "чтобы отправить снимок с рамками игроку.",
+            },
             {"tab": 0, "widget": None, "title": "Готово!", "text": "Вы всегда можете открыть это обучение заново, нажав на кнопку «?» в правом нижнем углу."},
         ]
 
         if not self.ui_settings.get("tutorial_shown", False):
             QTimer.singleShot(800, self._start_tutorial)
+        QTimer.singleShot(1200, lambda: self._check_update(automatic=True))
 
     def _build_sidebar(self) -> QFrame:
         sidebar = QFrame()
@@ -254,7 +282,8 @@ class MainWindow(QMainWindow):
         status_layout.addWidget(self.status_text, 1)
         layout.addWidget(self.status_card)
 
-        footer = QHBoxLayout()
+        footer = QGridLayout()
+        self.sidebar_footer = footer
         footer.setContentsMargins(0, 0, 0, 0)
         footer.setSpacing(8)
         self.btn_theme = QPushButton()
@@ -267,9 +296,14 @@ class MainWindow(QMainWindow):
         self.btn_help.setCursor(Qt.PointingHandCursor)
         self.btn_help.setToolTip("Обучение")
         self.btn_help.clicked.connect(self._start_tutorial)
-        footer.addWidget(self.btn_theme)
-        footer.addWidget(self.btn_help)
-        footer.addStretch(1)
+        self.btn_update = QPushButton()
+        self.btn_update.setObjectName("IconButton")
+        self.btn_update.setCursor(Qt.PointingHandCursor)
+        self.btn_update.clicked.connect(self._on_update_clicked)
+        footer.addWidget(self.btn_theme, 0, 0)
+        footer.addWidget(self.btn_help, 0, 1)
+        footer.addWidget(self.btn_update, 0, 2)
+        footer.setColumnStretch(3, 1)
         layout.addLayout(footer)
 
         return sidebar
@@ -348,6 +382,8 @@ class MainWindow(QMainWindow):
         if self._compact == compact:
             return
         self._compact = compact
+        self.sidebar_footer.removeWidget(self.btn_update)
+        self.sidebar_footer.addWidget(self.btn_update, 1 if compact else 0, 1 if compact else 2)
         self.sidebar.setFixedWidth(96 if compact else 236)
         if compact:
             self.sidebar_layout.setContentsMargins(12, 16, 12, 14)
@@ -384,7 +420,83 @@ class MainWindow(QMainWindow):
         theme_icon = "sun" if self.current_theme == "dark" else "moon"
         self.btn_theme.setIcon(make_icon(theme_icon, tokens["muted"], 17))
         self.btn_help.setIcon(make_icon("help", tokens["muted"], 17))
+        self._refresh_update_button()
         self.brand_mark.update()
+
+    def _refresh_update_button(self):
+        tokens = theme_tokens(self.current_theme)
+        available = is_newer(self.latest_version, self.installed_version)
+        icon = "download" if available else "refresh"
+        self.btn_update.setIcon(make_icon(icon, tokens["accent" if available else "muted"], 17))
+        self.btn_update.setEnabled(self.update_checker is None and bool(self.installed_version))
+        if self.update_checker is not None:
+            label = "Проверяю обновления…"
+        elif not self.installed_version:
+            label = "Не удалось прочитать локальный файл версии"
+        elif available:
+            label = f"Доступна версия {self.latest_version} (установлена {self.installed_version})"
+        else:
+            label = f"Проверить обновления (версия {self.installed_version})"
+        self.btn_update.setToolTip(label)
+        self.btn_update.setAccessibleName(label)
+
+    def _on_update_clicked(self):
+        if is_newer(self.latest_version, self.installed_version):
+            self._offer_update()
+        else:
+            self._check_update()
+
+    def _check_update(self, *, automatic: bool = False):
+        if self.update_checker is not None or not self.installed_version:
+            return
+        now = time()
+        try:
+            age = now - float(self.ui_settings.get("update_checked_at", 0))
+        except (ValueError, TypeError):
+            age = CHECK_INTERVAL
+        if automatic and 0 <= age < CHECK_INTERVAL:
+            return
+        self.ui_settings["update_checked_at"] = now
+        self._save_update_settings()
+        self.update_checker = UpdateCheck(self)
+        self.update_checker.finished.connect(
+            lambda version, error: self._update_checked(version, error, automatic)
+        )
+        self._refresh_update_button()
+        self.update_checker.start()
+
+    def _update_checked(self, version: str, error: str, automatic: bool):
+        self.update_checker.deleteLater()
+        self.update_checker = None
+        if not error:
+            self.latest_version = version
+            self.ui_settings["latest_version"] = version
+            self._save_update_settings()
+        self._refresh_update_button()
+        if automatic:
+            return
+        if error:
+            self.statusBar().showMessage(f"Не удалось проверить обновления. {error}", 7000)
+        elif is_newer(version, self.installed_version):
+            self._offer_update()
+        else:
+            self.statusBar().showMessage(f"Установлена актуальная версия {self.installed_version}", 5000)
+
+    def _save_update_settings(self):
+        try:
+            save_ui(self.ui_settings)
+        except OSError:
+            pass
+
+    def _offer_update(self):
+        answer = QMessageBox.question(
+            self, "Доступно обновление",
+            f"Доступна версия {self.latest_version}. Сейчас установлена {self.installed_version}.\n\n"
+            "Открыть страницу релиза на GitHub?",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if answer == QMessageBox.Yes:
+            QDesktopServices.openUrl(QUrl(RELEASE_URL))
 
     def _toggle_theme(self):
         self.current_theme = "light" if self.current_theme == "dark" else "dark"
@@ -409,7 +521,6 @@ class MainWindow(QMainWindow):
         self.ui_settings["tutorial_shown"] = True
         save_ui(self.ui_settings)
         self.tutorial_step = 0
-        self.popup.show()
         self._next_tutorial_step()
 
     def _end_tutorial(self):
@@ -418,7 +529,7 @@ class MainWindow(QMainWindow):
         self.tutorial_step = 0
 
     def _position_popup(self):
-        if not self.popup.isVisible() or self.tutorial_step == 0:
+        if self.tutorial_step == 0:
             return
 
         step = self.steps[self.tutorial_step - 1]
@@ -432,7 +543,7 @@ class MainWindow(QMainWindow):
                 px = global_pos.x() + 15
                 py = global_pos.y() + rect.height() + 15
 
-                screen = QApplication.primaryScreen().availableGeometry()
+                screen = (QApplication.screenAt(global_pos) or self.screen()).availableGeometry()
 
                 if py + self.popup.height() > screen.bottom():
                     py = global_pos.y() - self.popup.height() - 15
@@ -440,6 +551,7 @@ class MainWindow(QMainWindow):
                     py = screen.top() + 15
                 if px + self.popup.width() > screen.right():
                     px = screen.right() - self.popup.width() - 15
+                px = max(screen.left(), px)
 
                 self.popup.move(px, py)
         else:
@@ -460,11 +572,10 @@ class MainWindow(QMainWindow):
             self.tabs.setCurrentIndex(step["tab"])
 
         self.popup.set_step(step["title"], step["text"], self.tutorial_step + 1, len(self.steps))
-        self.popup.show()
-        self.popup.raise_()
-
         self.tutorial_step += 1
         self._position_popup()
+        self.popup.show()
+        self.popup.raise_()
 
     def _prev_tutorial_step(self):
         if self.tutorial_step > 1:
@@ -508,8 +619,19 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
         event.acceptProposedAction()
-        self.tabs.setCurrentWidget(self.analyze_tab)
-        self.analyze_tab.add_files(paths)
+        self.open_paths(paths, select_logs=True)
+
+    def open_paths(self, paths: list[str], *, auto_open=False, select_logs=False) -> bool:
+        images = [path for path in paths if is_image_name(path)]
+        logs = [path for path in paths if not is_image_name(path)]
+        if logs:
+            if select_logs:
+                self.tabs.setCurrentWidget(self.analyze_tab)
+            self.analyze_tab.add_files(logs, auto_open=auto_open)
+        if images and self.photos_tab.add_photos(images):
+            self.tabs.setCurrentWidget(self.photos_tab)
+            return True
+        return False
 
     def _set_drag_active(self, active: bool):
         if self._drag_active == active:

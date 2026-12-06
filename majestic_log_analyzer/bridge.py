@@ -7,7 +7,7 @@ import tempfile
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import Optional
 
 
 SERVER_NAME = "MajesticLogAnalyzer_SingleInstance"
@@ -21,6 +21,7 @@ MAX_FILES = 64
 
 TEMP_SUBDIR = "majestic-log-analyzer"
 ALLOWED_EXTENSIONS = {".log", ".txt"}
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 
 
 class BridgeError(Exception):
@@ -39,6 +40,7 @@ class BridgeRequest:
     inline_files: list[InlineFile] = field(default_factory=list)
     auto_open: bool = False
     source: str = "local"
+    images: bool = False
 
 
 def temp_dir() -> Path:
@@ -47,13 +49,19 @@ def temp_dir() -> Path:
     return directory
 
 
-def safe_filename(name: str, fallback: str = "discord.log") -> str:
+def safe_filename(name: str, fallback: str = "discord.log", *,
+                  extensions: set[str] = ALLOWED_EXTENSIONS) -> str:
     candidate = (name or "").replace("\\", "/").rsplit("/", 1)[-1]
     candidate = re.sub(r"[^\w\-. ()]+", "_", candidate, flags=re.UNICODE).strip(" .")
-    candidate = candidate[:180] or fallback
-    if Path(candidate).suffix.lower() not in ALLOWED_EXTENSIONS:
-        candidate += ".log"
-    return candidate
+    suffix = Path(candidate).suffix
+    if suffix.lower() not in extensions:
+        suffix = Path(fallback).suffix
+        return (candidate[:170] + suffix) if candidate else fallback
+    return candidate[:-len(suffix)][:170] + suffix
+
+
+def is_image_name(name: str) -> bool:
+    return Path(name).suffix.lower() in IMAGE_EXTENSIONS
 
 
 def is_log_name(name: str) -> bool:
@@ -123,7 +131,8 @@ def parse_request(raw: bytes) -> BridgeRequest:
 
     if not isinstance(payload, dict):
         raise BridgeError("payload must be a JSON object")
-    if payload.get("type", "open_logs") != "open_logs":
+    request_type = payload.get("type", "open_logs")
+    if request_type not in ("open_logs", "open_images"):
         raise BridgeError("unsupported request type")
 
     entries = payload.get("files") or []
@@ -157,17 +166,21 @@ def parse_request(raw: bytes) -> BridgeRequest:
         inline_files=inline_files,
         auto_open=bool(auto_open),
         source=str(source)[:64],
+        images=request_type == "open_images",
     )
 
 
-def materialize(inline_files: list[InlineFile]) -> list[str]:
+def materialize(inline_files: list[InlineFile], *, images: bool = False) -> list[str]:
     if not inline_files:
         return []
 
     directory = temp_dir()
     written: list[str] = []
     for item in inline_files:
-        safe = safe_filename(item.name)
+        if images and not is_image_name(item.name):
+            continue
+        safe = (safe_filename(item.name, "discord.png", extensions=IMAGE_EXTENSIONS)
+                if images else safe_filename(item.name))
         destination = directory / f"bridge_{uuid.uuid4().hex}_{safe}"
         try:
             destination.write_bytes(item.data)

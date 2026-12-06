@@ -20,7 +20,7 @@ Output/
 
 # PyInstaller
 *.spec
-!build.spec          # твой ручной спек держим
+!build.spec
 
 # Nuitka
 *.build/
@@ -61,5 +61,6 @@ $RECYCLE.BIN/
 *.tmp
 *.swp
 *.iss
+!installer.iss
 Сборка.txt
 **/ui.json

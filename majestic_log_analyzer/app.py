@@ -104,18 +104,25 @@ def main() -> None:
             win.activateWindow()
             _force_foreground(int(win.winId()))
 
-    def _process_request(raw: bytes):
+    def _process_request(raw: bytes) -> bytes:
         try:
             request = bridge.parse_request(raw)
             paths = list(request.paths)
-            paths.extend(bridge.materialize(request.inline_files))
+            paths.extend(bridge.materialize(request.inline_files, images=request.images))
         except Exception as exc:
             print(f"[bridge] rejected request: {exc}")
-            return
+            return b""
 
+        if request.images:
+            paths = [path for path in paths if bridge.is_image_name(path)]
         if paths:
-            win.analyze_tab.add_files(paths, auto_open=request.auto_open)
+            opened_images = win.open_paths(paths, auto_open=request.auto_open)
+        else:
+            opened_images = False
         _bring_to_front()
+        if request.images:
+            return b"OK\n" if opened_images else b"NO_IMAGES\n"
+        return b""
 
     def _handle_socket(sock: QLocalSocket):
         state = {"buffer": bytearray(), "done": False}
@@ -124,7 +131,12 @@ def main() -> None:
             if state["done"]:
                 return
             state["done"] = True
-            _process_request(bytes(state["buffer"]))
+            state["buffer"].extend(sock.readAll().data())
+            reply = _process_request(bytes(state["buffer"]))
+            if reply:
+                sock.write(reply)
+                sock.flush()
+            sock.disconnectFromServer()
             sock.deleteLater()
 
         def read():
@@ -141,9 +153,10 @@ def main() -> None:
                 sock.deleteLater()
                 return
 
-            if b"\n" in chunk:
+            buffer = state["buffer"]
+            prefix_length = len(bridge.ENVELOPE_PREFIX) if buffer.startswith(bridge.ENVELOPE_PREFIX) else 0
+            if buffer.find(b"\n", prefix_length) != -1 and buffer.endswith(b"\n"):
                 finish()
-                sock.disconnectFromServer()
 
         sock.readyRead.connect(read)
         sock.disconnected.connect(finish)
@@ -155,6 +168,6 @@ def main() -> None:
     server.newConnection.connect(_on_new_connection)
 
     if cli_paths:
-        QTimer.singleShot(100, lambda: win.analyze_tab.add_files(cli_paths))
+        QTimer.singleShot(100, lambda: win.open_paths(cli_paths))
 
     sys.exit(app.exec())

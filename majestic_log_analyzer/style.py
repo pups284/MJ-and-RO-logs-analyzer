@@ -670,10 +670,12 @@ QProgressBar#TutorialProgress::chunk {
     background-color: $accent;
     border-radius: 2px;
 }
+QDialog#TutorialPopup {
+    background-color: $card;
+}
 QFrame#TutorialCard {
     background-color: $card;
     border: 1px solid $border_strong;
-    border-radius: $radius_xl;
 }
 QMessageBox {
     background-color: $bg;

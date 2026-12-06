@@ -112,6 +112,13 @@ def _icon_pixmap(name: str, color: str, size: int) -> QPixmap:
         path.lineTo(2.8, 14.0)
         path.closeSubpath()
         painter.drawPath(path)
+    elif name == "photo":
+        painter.drawRoundedRect(QRectF(2.5, 3.5, 13, 11), 2, 2)
+        painter.drawEllipse(QRectF(5.5, 6, 2, 2))
+        painter.drawLine(4.5, 13, 8.5, 9.5)
+        painter.drawLine(8.5, 9.5, 11, 12)
+        painter.drawLine(10, 11, 12, 8.5)
+        painter.drawLine(12, 8.5, 15, 11.5)
     elif name == "plus":
         painter.drawLine(9.0, 3.4, 9.0, 14.6)
         painter.drawLine(3.4, 9.0, 14.6, 9.0)
