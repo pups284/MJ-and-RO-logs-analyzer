@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from bisect import bisect_left
 from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
 from statistics import median
@@ -26,14 +27,24 @@ _HEADERS = {"имя", "name", "название", "файл", "item", "разм�
             "датаизменения", "datemodified"}
 _HIDDEN_EXTENSIONS = {name.rsplit(".", 1)[0]: name for name in KNOWN if name.rfind(".") > 0}
 _EPIC_SDK = re.compile(r"eossdk-win64-shipping-\d+(?:[.,]+\d+){1,3}(?:\.dll)?$")
-_SIZE = re.compile(r"([0-9]+(?:[ ,.][0-9]{3})*)\s*(?:[kк][bбs56в]|ki[bб])", re.I)
-_SIZE_WITH_CLIPPED_UNIT = re.compile(r"(\d+(?:[ ,.][0-9]{3})*)\s*[kк]?", re.I)
+# OCR can join some digit groups while keeping the spaces between others.
+_SIZE_NUMBER = r"([0-9]+(?:[ ,.](?:[0-9]{3})+)*)"
+_SIZE = re.compile(rf"{_SIZE_NUMBER}\s*(?:[kк][bбs56в]|ki[bб])", re.I)
+_SIZE_WITH_CLIPPED_UNIT = re.compile(rf"{_SIZE_NUMBER}\s*[kк]?", re.I)
 _SIZE_UNIT = re.compile(r"(?:[kк][bбs56в]|ki[bб])$", re.I)
 _DATE = re.compile(r"^\d{1,2}[./-]?\d{2}[./-]?(?:19|20)\d{2}$")
 _DATE_CANDIDATE = re.compile(r"^\d{1,2}[./-]?\d{2}[./-]?\d{4}$")
 _DATE_HEADERS = {"дата", "date", "aaта", "aaтa", "aata", "aara", "nata", "датаизменения"}
 _SIZE_HEADERS = {"размер", "size", "pa3mep", "paзmep", "pasuep", "puuep"}
 _TYPE_HEADERS = {"тип", "type", "tnn", "tun", "tyn", "tnp"}
+_EXTRA_TYPE = re.compile(
+    r'["“«]\s*(?:asi|png|jpe?g|bmp|webp|gif)\s*["”»]'
+    r'|\b(?:asi|png|jpe?g|bmp|webp|gif)\s+(?:file|image)\b', re.I
+)
+_RESHADE_LOG = re.compile(r"r?eshade\.?[il1]og([0-9]+)$")
+_RESHADE_LOG_TYPE = re.compile(r'["“«]\s*log([0-9ia]+)\s*["”»]', re.I)
+_ASI_TYPE = re.compile(r'["“«]\s*asi\s*["”»]|\basi\s+file\b', re.I)
+_MOD_ENTRIES = {"mods", "d3dcompiler_46e.dll"}
 _ICON_READINGS = {"—", "–", "•", "o", "0", "b", "d", "i", "l", "u"}
 _HOMOGLYPHS = str.maketrans("авсекмортхуАВСЕКМОРТХУ", "abcekmoptxyABCEKMOPTXY")
 _OCR_ALIASES = {
@@ -62,6 +73,25 @@ class Word:
 
 
 @dataclass(frozen=True)
+class ExplorerTable:
+    name_start: float
+    date_start: float
+    type_start: float
+    size_start: float
+    size_end: float
+    header_bottom: float
+    glyph: float
+    slope: float = 0
+
+    def row_y(self, x: float, y: float) -> float:
+        return y - (x - self.name_start) * self.slope
+
+    def contains_name(self, x: float, y: float) -> bool:
+        return (self.name_start - .85 * self.glyph <= x < self.date_start
+                and self.row_y(x, y) > self.header_bottom)
+
+
+@dataclass(frozen=True)
 class PhotoRow:
     name: str
     key: str
@@ -71,6 +101,8 @@ class PhotoRow:
     confirmed: bool = False
     readings: tuple[str, ...] = ()
     manual: bool = False
+    extra_type: bool = False
+    size_conflicts: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -86,10 +118,14 @@ def _key(text: str) -> str:
     key = re.sub(r"[,·](?=[a-z0-9]+$)", ".", key)
     key = re.sub(r"\.d[il1]{2}$", ".dll", key)
     key = re.sub(r"^(gfsdk)(txaa|shadowlib)", r"\1_\2", key)
+    key = re.sub(r"^gfsdk_txaaalpharesolve(?=[.])", "gfsdk_txaa_alpharesolve", key)
     key = re.sub(r"^(gfsdk_(?:txaa(?:_alpharesolve)?|shadowlib))win64\b", r"\1.win64", key)
     key = re.sub(r"^(d3dcsx|d3dcompiler)(46)(?=\.|$)", r"\1_\2", key)
     if key in {"gta5be", "gta5-be"}:
         return "gta5_be"
+    reshade_log = _RESHADE_LOG.fullmatch(key)
+    if reshade_log:
+        return f"reshade.log{reshade_log[1]}"
     if _EPIC_SDK.fullmatch(key):
         return "eossdk-win64-shipping.dll"
     archive = re.fullmatch(r"[x18*]64([a-w01])(?:[.,'’]*r(?:p[f;(!]?|f{1,2})?)?", key)
@@ -104,6 +140,14 @@ def _key(text: str) -> str:
     if key not in KNOWN:
         key = _HIDDEN_EXTENSIONS.get(key, key)
     return _OCR_ALIASES.get(key, key)
+
+
+def _is_mod_entry(key: str) -> bool:
+    return key in _MOD_ENTRIES or _is_numbered_reshade_log(key)
+
+
+def _is_numbered_reshade_log(key: str) -> bool:
+    return bool(re.fullmatch(r"reshade\.log[0-9]+", key))
 
 
 def correct_row_name(row: PhotoRow, name: str) -> PhotoRow:
@@ -157,12 +201,76 @@ def _read_size_cell(words: list[Word], *, clipped_unit: bool = False) -> int | N
     return int(re.sub(r"\D", "", match[1])) if match else None
 
 
+def _scan_words(raw_words: list[dict], sx: float, sy: float,
+                offset: int = 0, top: int = 0) -> list[Word]:
+    return [Word(w["text"], w["x"] / sx + offset, w["y"] / sy + top, w["w"] / sx, w["h"] / sy)
+            for w in raw_words if w["text"].strip() and w["h"]]
+
+
+def _photo_row(name_words: list[Word], type_words: list[Word], size_words: list[Word]) -> PhotoRow | None:
+    name = " ".join(w.text for w in name_words)
+    metadata = " ".join(w.text for w in type_words)
+    key = _key(name)
+    if not _is_numbered_reshade_log(key) and re.fullmatch(r"r?eshade(?:\.?[il1]og[0-9ilaog]*)?", key):
+        log_type = _RESHADE_LOG_TYPE.search(metadata)
+        if log_type:
+            number = log_type[1].lower().translate(str.maketrans("ia", "14"))
+            key = f"reshade.log{number}"
+    if key.endswith(".asl") and _ASI_TYPE.search(metadata):
+        key = key.removesuffix(".asl") + ".asi"
+    if key == "update" and re.search(r"rpf", metadata, re.I):
+        key = "update.rpf"
+    header = re.sub(r"\s+", "", name.lower())
+    if header in _HEADERS or key in _HEADERS or not any(c.isalpha() for c in key):
+        return None
+    if any(c in name for c in '\\/:<>?"|'):
+        return None
+    size_kb = _read_size_cell(size_words)
+    left, top = name_words[0].x, min(w.y for w in name_words)
+    right = max(w.x + w.w for w in name_words)
+    bottom = max(w.y + w.h for w in name_words)
+    return PhotoRow(name, key, (left, top, right - left, bottom - top), size_kb,
+                    "…" in name or "..." in name, extra_type=bool(_EXTRA_TYPE.search(metadata)))
+
+
+def _table_rows(words: list[Word], table: ExplorerTable) -> list[PhotoRow]:
+    names = [w for w in words if table.contains_name(w.x, w.y)]
+    lines = _row_line(names, table.glyph)
+    lines = [line for line in lines if line[0].x <= table.name_start + 1.4 * table.glyph]
+    if not lines:
+        return []
+    lines.sort(key=lambda line: table.row_y(line[0].x, line[0].center))
+    centers = [table.row_y(line[0].x, line[0].center) for line in lines]
+    # A date can locate a row even when OCR misses its filename. Reserve that row's cells.
+    date_centers = [table.row_y(w.x, w.center) for w in words
+                    if table.date_start <= w.x < table.date_start + 2 * table.glyph
+                    and _DATE_CANDIDATE.fullmatch(w.text)]
+    slots = sorted([(y, index) for index, y in enumerate(centers)]
+                   + [(y, None) for y in date_centers
+                      if all(abs(y - center) > .85 * table.glyph for center in centers)],
+                   key=lambda slot: slot[0])
+    positions = [y for y, _ in slots]
+    cells: list[tuple[list[Word], list[Word]]] = [([], []) for _ in lines]
+    for word in sorted(words, key=lambda w: w.x):
+        if not table.type_start <= word.x < table.size_end:
+            continue
+        y = table.row_y(word.x, word.center)
+        index = bisect_left(positions, y)
+        center, row_index = min(slots[max(0, index - 1):index + 1], key=lambda slot: abs(slot[0] - y))
+        if row_index is not None and abs(center - y) <= .85 * table.glyph:
+            type_words, size_words = cells[row_index]
+            (size_words if word.x >= table.size_start else type_words).append(word)
+    return [row for line, (type_words, size_words) in zip(lines, cells)
+            if (row := _photo_row(line, type_words, size_words)) is not None]
+
+
 def read_rows(raw_words: list[dict], sx: float = 1, sy: float = 1,
-              offset: int = 0, top: int = 0) -> list[PhotoRow]:
-    words = [Word(w["text"], w["x"] / sx + offset, w["y"] / sy + top, w["w"] / sx, w["h"] / sy)
-             for w in raw_words if w["text"].strip() and w["h"]]
+              offset: int = 0, top: int = 0, *, table: ExplorerTable | None = None) -> list[PhotoRow]:
+    words = _scan_words(raw_words, sx, sy, offset, top)
     if not words:
         return []
+    if table is not None:
+        return _table_rows(words, table)
     height = median(w.h for w in words)
     lines = _row_line(words, height)
     # Recognized GTA names identify the Explorer name column even if OCR reads icons as text.
@@ -190,26 +298,83 @@ def read_rows(raw_words: list[dict], sx: float = 1, sy: float = 1,
                      or _key(" ".join(w.text for w in name_words[1:])) in KNOWN)):
             name_words = name_words[1:]
             tail = tail[1:]
-        name = " ".join(w.text for w in name_words)
-        metadata = " ".join(w.text for w in tail[len(name_words):])
-        key = _key(name)
-        if key == "update" and re.search(r"rpf", metadata, re.I):
-            key = "update.rpf"
-        header = re.sub(r"\s+", "", name.lower())
-        if header in _HEADERS or key in _HEADERS or not any(c.isalpha() for c in key):
-            continue
-        if any(c in name for c in "\\/:<>?\"|"):
-            continue
-        size_kb = _read_size_cell(tail[len(name_words):])
-        expected = EXPECTED_KB.get(key)
-        if expected is not None and size_kb != expected and str(expected).startswith(str(size_kb)):
-            size_kb = None
-        left, top = name_words[0].x, min(w.y for w in name_words)
-        right = max(w.x + w.w for w in name_words)
-        bottom = max(w.y + w.h for w in name_words)
-        rows.append(PhotoRow(name, key, (left, top, right - left, bottom - top), size_kb,
-                             "…" in name or "..." in name))
+        metadata = tail[len(name_words):]
+        row = _photo_row(name_words, metadata, metadata)
+        if row is not None:
+            rows.append(row)
     return rows
+
+
+def _column_start(positions: list[float], glyph: float) -> tuple[float, int]:
+    if not positions:
+        return 0, 0
+    cluster = max(([x for x in positions if abs(x - start) <= .85 * glyph] for start in positions),
+                  key=len)
+    return median(cluster), len(cluster)
+
+
+def explorer_table(scans: list[tuple[list[dict], float, float]], width: int,
+                   rows: list[PhotoRow]) -> ExplorerTable | None:
+    fallback = None
+    for raw, sx, sy in scans:
+        words = _scan_words(raw, sx, sy)
+        if not words:
+            continue
+        glyph = median(w.h for w in words)
+        dates = [w for w in words if _DATE_CANDIDATE.fullmatch(w.text)]
+        date_x, date_count = _column_start([w.x for w in dates], glyph)
+        sizes = [w for w in words if _SIZE_UNIT.fullmatch(w.text) or _SIZE.fullmatch(w.text)]
+        headers = [(date, size) for date in words if date.text.casefold() in _DATE_HEADERS
+                   for size in words if size.text.casefold() in _SIZE_HEADERS
+                   and size.x - date.x >= 8 * glyph and abs(size.center - date.center) <= 1.6 * glyph]
+        for date, size in headers:
+            header_glyph = max(date.h, size.h)
+            table = _fit_explorer_table(words, rows, date.x, size.x, date.y + date.h, header_glyph, width,
+                                        sizes, (size.center - date.center) / (size.x - date.x))
+            if table is not None:
+                return table
+        if fallback is None and date_count >= 3:
+            units = [w for w in sizes if w.x > date_x + 9 * glyph]
+            size_end, unit_count = _column_start([w.x + w.w for w in units], glyph)
+            if unit_count >= 2:
+                first_date = min(w.y for w in dates if abs(w.x - date_x) <= 1.5 * glyph)
+                fallback = _fit_explorer_table(words, rows, date_x, size_end - 9 * glyph,
+                                               first_date - 2 * glyph, glyph, width, units)
+    return fallback
+
+
+def _fit_explorer_table(words: list[Word], rows: list[PhotoRow], date_x: float, size_x: float, header_bottom: float,
+                        glyph: float, width: int, units: list[Word], slope: float = 0) -> ExplorerTable | None:
+    candidates = [w for w in words if w.x < date_x - 2 * glyph and w.y > header_bottom - 2 * glyph]
+    starts = [line[i].x for line in _row_line(candidates, glyph) for i in range(len(line))
+              if _key(" ".join(w.text for w in _name_words(line[i:], glyph))) in KNOWN]
+    name_x, count = _column_start(starts, glyph)
+    if count < 2:
+        name_x, count = _column_start([x for row in rows if row.key in KNOWN
+                                       for x, y, _, _ in (row.rect,)
+                                       if x < date_x - 2 * glyph and y > header_bottom], glyph)
+    if count < 2:
+        return None
+    # A centered heading can be slightly higher or lower because of letter shapes.
+    slope = slope if abs(slope * (size_x - name_x)) > .45 * glyph else 0
+    header_bottom -= (date_x - name_x) * slope
+    aligned_types = [w.x for w in words if w.text.casefold() in _TYPE_HEADERS
+                     and date_x + 5 * glyph < w.x < size_x - 2 * glyph
+                     and abs(w.y - (w.x - name_x) * slope - header_bottom) <= 1.6 * glyph]
+    if aligned_types:
+        type_x = min(aligned_types)
+    else:
+        # If OCR misses the heading, look for the stable left edge of the type cells past the timestamp.
+        between = [w for w in words if date_x + 8.5 * glyph < w.x < size_x - glyph
+                   and w.y - (w.x - name_x) * slope > header_bottom]
+        type_x, type_count = _column_start([line[0].x for line in _row_line(between, glyph)], glyph)
+        if type_count < 2:
+            type_x = size_x
+    ends = [w.x + w.w for w in units if w.x >= size_x - glyph
+            and w.y - (w.x - name_x) * slope > header_bottom]
+    size_end = median(ends) + 2.5 * glyph if ends else size_x + 16 * glyph
+    return ExplorerTable(name_x, date_x - .65 * glyph, type_x - .65 * glyph,
+                         size_x - .65 * glyph, min(width, size_end), header_bottom, glyph, slope)
 
 
 def explorer_table_crop(scans: list[tuple[list[dict], float, float]],
@@ -293,7 +458,11 @@ def name_crop(rows: list[PhotoRow], scans: list[tuple[list[dict], float, float]]
 
 
 def keep_name_column(rows: list[PhotoRow], scans: list[tuple[list[dict], float, float]],
-                     name_end: int | None, table_top: float | None = None) -> list[PhotoRow]:
+                     name_end: int | None, table_top: float | None = None,
+                     *, table: ExplorerTable | None = None) -> list[PhotoRow]:
+    if table is not None:
+        return [row for row in rows if table.contains_name(*row.rect[:2])
+                and row.rect[0] <= table.name_start + 1.4 * table.glyph]
     anchors = [row for row in rows if row.key in KNOWN]
     if not anchors:
         return rows
@@ -348,49 +517,70 @@ def explorer_row_centers(rows: list[PhotoRow]) -> tuple[list[tuple[float, float]
     return centers, pitch
 
 
+def _size_values(row: PhotoRow) -> set[int]:
+    return {row.size_kb} if row.size_kb is not None else set(row.size_conflicts)
+
+
+def _with_sizes(row: PhotoRow, values: set[int]) -> PhotoRow:
+    return replace(row, size_kb=next(iter(values)) if len(values) == 1 else None,
+                   size_conflicts=tuple(sorted(values)) if len(values) > 1 else ())
+
+
 def recover_sizes(rows: list[PhotoRow], scans: list[tuple[list[dict], float, float]],
-                  name_end: int) -> list[PhotoRow]:
+                  name_end: int, *, table: ExplorerTable | None = None,
+                  isolated: bool = False) -> list[PhotoRow]:
+    scans_words = [_scan_words(raw, sx, sy) for raw, sx, sy in scans]
     result = []
     for row in rows:
-        expected = EXPECTED_KB.get(row.key)
-        if expected is not None and row.size_kb is None:
-            _, y, _, h = row.rect
-            votes: dict[int, int] = {}
-            # On photos of monitors, the size may sit slightly above or below the filename.
-            for words, sx, sy in scans:
-                tail = sorted((Word(w["text"], w["x"] / sx, w["y"] / sy, w["w"] / sx, w["h"] / sy)
-                               for w in words if w["x"] / sx > name_end + 6 * h
-                               and abs((w["y"] + w["h"] / 2) / sy - y - h / 2) <= 1.25 * h),
-                              key=lambda w: w.x)
-                value = _read_size_cell(tail, clipped_unit=True)
+        if row.key in EXPECTED_KB:
+            x, y, _, h = row.rect
+            center = y + h / 2
+            values = _size_values(row)
+            clipped: dict[int, int] = {}
+            for words in scans_words:
+                if table is not None:
+                    row_y = table.row_y(x, center)
+                    tail = [w for w in words if table.size_start <= w.x < table.size_end
+                            and abs(table.row_y(w.x, w.center) - row_y) <= .85 * table.glyph]
+                elif isolated:
+                    tail = list(words)
+                else:
+                    tail = [w for w in words if w.x > name_end + 6 * h and abs(w.center - center) <= .85 * h]
+                tail.sort(key=lambda w: w.x)
+                value = _read_size_cell(tail)
                 if value is not None:
-                    if value != expected and str(expected).startswith(str(value)):
-                        continue
-                    votes[value] = votes.get(value, 0) + 1
-            if expected in votes:
-                row = replace(row, size_kb=expected)
-            elif len(votes) == 1 and next(iter(votes.values())) >= 2:
-                row = replace(row, size_kb=next(iter(votes)))
+                    values.add(value)
+                elif isolated and (value := _read_size_cell(tail, clipped_unit=True)) is not None:
+                    clipped[value] = clipped.get(value, 0) + 1
+            values.update(value for value, count in clipped.items() if count >= 2)
+            row = _with_sizes(row, values)
         result.append(row)
     return result
 
 
-def size_crop(rows: list[PhotoRow], scans: list[tuple[list[dict], float, float]],
-              name_end: int, width: int, height: int) -> tuple[int, int, int, int] | None:
-    missing = [row for row in rows if row.key in EXPECTED_KB and row.size_kb is None]
-    if not missing:
+def size_crop(row: PhotoRow, scans: list[tuple[list[dict], float, float]],
+              name_end: int, width: int, height: int, *,
+              table: ExplorerTable | None = None) -> tuple[int, int, int, int] | None:
+    if row.key not in EXPECTED_KB or row.size_kb == EXPECTED_KB[row.key]:
         return None
-    glyph = median(row.rect[3] for row in missing)
-    top = max(0, round(min(row.rect[1] for row in missing) - glyph))
-    bottom = min(height, round(max(row.rect[1] + row.rect[3] for row in missing) + glyph))
-    units = [(w["x"] + w["w"]) / sx for words, sx, sy in scans for w in words
-             if w["x"] / sx > name_end + 6 * glyph and top <= w["y"] / sy <= bottom
-             and _SIZE_UNIT.search(w["text"])]
-    if not units:
-        return None
-    end = median(units)
-    left = max(0, round(end - 8 * glyph))
-    right = min(width, round(end + 1.5 * glyph))
+    x, y, _, h = row.rect
+    center = y + h / 2
+    glyph = table.glyph if table else h
+    half_height = .85 * glyph
+    if table is not None:
+        left, right = max(0, round(table.size_start)), min(width, round(table.size_end))
+        shifts = sorted(((left - x) * table.slope, (right - x) * table.slope))
+    else:
+        units = [(w["x"] + w["w"]) / sx for words, sx, sy in scans for w in words
+                 if w["x"] / sx > name_end + 6 * glyph and abs(w["y"] / sy - y) <= 4 * glyph
+                 and (_SIZE_UNIT.fullmatch(w["text"]) or _SIZE.fullmatch(w["text"]))]
+        if not units:
+            return None
+        end = median(units)
+        left, right = max(0, round(end - 9 * glyph)), min(width, round(end + 1.5 * glyph))
+        shifts = (0, 0)
+    top = max(0, round(center + shifts[0] - half_height))
+    bottom = min(height, round(center + shifts[1] + half_height))
     return (left, top, right - left, bottom - top) if right > left and bottom > top else None
 
 
@@ -412,20 +602,19 @@ def merge_rows(primary: list[PhotoRow], secondary: list[PhotoRow]) -> list[Photo
         best = other
         exact_name = row.name.casefold() == row.key
         specific_archive = other.key == "x64" and _ARCHIVE_NAME.fullmatch(row.key)
-        if (row.key == other.key and exact_name) or (
-            row.key in KNOWN and (other.key not in KNOWN or specific_archive)
-        ):
+        prefer_stock = row.key in KNOWN and (other.key not in KNOWN or specific_archive)
+        prefer_mod = _is_mod_entry(row.key) and other.key not in KNOWN and not _is_mod_entry(other.key)
+        if (row.key == other.key and exact_name) or prefer_stock or prefer_mod:
             best = row
-        sizes = {r.size_kb for r in (row, other) if r.key == best.key and r.size_kb is not None}
-        expected = EXPECTED_KB.get(best.key)
-        size = expected if expected in sizes else sizes.pop() if len(sizes) == 1 else None
+        sizes = set().union(*(_size_values(r) for r in (row, other) if r.key == best.key))
         confirmed = row.key == other.key or best.confirmed
-        merged[index] = PhotoRow(
-            best.name, best.key, best.rect, size,
+        merged[index] = _with_sizes(PhotoRow(
+            best.name, best.key, best.rect, None,
             ("…" in best.name or "..." in best.name)
             or (best.key not in KNOWN and not confirmed), confirmed,
             tuple(dict.fromkeys((other.readings or (other.name,)) + (row.readings or (row.name,)))),
-        )
+            extra_type=any(r.extra_type for r in (row, other)),
+        ), sizes)
     return sorted(merged, key=lambda row: row.rect[1])
 
 
@@ -434,9 +623,21 @@ def repair_names(rows: list[PhotoRow]) -> list[PhotoRow]:
         return re.sub(r"[^a-z0-9]", "", _key(name).removesuffix(".dll"))
 
     variants = [(key, compact(key)) for key in ROOT_FILES]
+    log_anchors = [row for row in rows
+                   if _is_numbered_reshade_log(row.key) and row.name.casefold() == row.key]
     result = []
     for row in rows:
-        if row.key in KNOWN or row.confirmed:
+        if _is_numbered_reshade_log(row.key) and row.name.casefold() != row.key:
+            x, y, w, h = row.rect
+            # Use neighboring log names to cover the full filename when OCR missed a fragment.
+            nearby = [anchor.rect for anchor in log_anchors if len(anchor.key) == len(row.key)
+                      and abs(anchor.rect[0] - x) <= h and abs(anchor.rect[1] - y) <= 16 * h]
+            if nearby:
+                left = min(x, median(ax for ax, _, _, _ in nearby))
+                right = max(x + w, median(ax + aw for ax, _, aw, _ in nearby))
+                row = replace(row, rect=(left, y, right - left, h))
+            row = replace(row, name="ReShade" + row.key.removeprefix("reshade"))
+        if row.key in KNOWN or row.confirmed or _is_mod_entry(row.key) or row.extra_type:
             result.append(row)
             continue
         readings = {compact(name) for name in row.readings}
@@ -470,11 +671,13 @@ def check_rows(rows: list[PhotoRow], folder: str) -> list[Finding]:
     expected = UPDATE_ENTRIES if folder == "update" else ROOT_FILES
     findings = []
     for index, row in enumerate(rows):
-        if row.key not in expected:
+        if row.key in EXPECTED_KB and row.size_conflicts:
+            options = " / ".join(f"{size:,} КБ".replace(",", " ") for size in row.size_conflicts)
+            findings.append(Finding(row, f"Проверьте размер на фото · OCR прочитал {options}", False))
+        elif row.key not in expected:
             if row.manual:
                 findings.append(Finding(row, "Лишний файл или папка"))
                 continue
-            # Small OCR errors in stock names shouldn't be sent as instructions to delete them.
             damaged_archive = (len(row.key) <= 10
                                and re.match(r"[x18*]64.*(?:\.r|rpa?p?f)", row.key)
                                and not re.fullmatch(r"x64[a-z]\.rpf", row.key))
@@ -483,6 +686,10 @@ def check_rows(rows: list[PhotoRow], folder: str) -> list[Finding]:
                     and rows[index - 1].key == "gta5" and row.name.casefold() == "gta5 rf"):
                 findings.append(Finding(row, "Возможно GTA5_BE · окончание имени неразборчиво",
                                         False, "GTA5_BE"))
+            elif ((_is_mod_entry(row.key) or row.extra_type)
+                  and len(row.key) >= 3 and not re.search(r"…|\.{3}", row.name)
+                  and not damaged_archive and not damaged_launcher):
+                findings.append(Finding(row, "Лишний файл или папка"))
             elif row.doubtful or not row.confirmed or damaged_archive or damaged_launcher:
                 findings.append(Finding(row, "Проверьте имя на фото", False))
             else:
