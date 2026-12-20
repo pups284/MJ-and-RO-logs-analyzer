@@ -1,5 +1,6 @@
 ﻿from __future__ import annotations
 
+import codecs
 import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
@@ -15,6 +16,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..analysis import analyze
+from ..bridge import attachment_name
 from ..log_metadata import extract_metadata, format_metadata, short_metadata_tag
 from ..models import Finding, LoadedFile, Note, utc_now_iso
 from ..normalization import detect_log_type
@@ -34,6 +36,20 @@ ALLOWED_LOG_EXTENSIONS = {".log", ".txt"}
 
 def _is_log_path(p) -> bool:
     return Path(p).suffix.lower() in ALLOWED_LOG_EXTENSIONS
+
+
+def _read_log(path: Path) -> str:
+    with path.open("rb") as stream:
+        prefix = stream.read(4)
+    if prefix.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
+        encoding = "utf-32"
+    elif prefix.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        encoding = "utf-16"
+    else:
+        encoding = "utf-8-sig"
+    # Text mode already normalizes CRLF and CR. Match Qt's paragraph boundaries
+    # without removing trailing blank lines on every reanalysis.
+    return path.read_text(encoding=encoding, errors="replace").replace("\u2029", "\n").replace("\u2028", "\n")
 
 
 COL_ICON = 0
@@ -171,7 +187,7 @@ class AnalyzeTab(QWidget):
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(34)
         self.table.itemSelectionChanged.connect(self._on_findings_select)
-        self.table.doubleClicked.connect(self.open_in_editor)
+        self.table.doubleClicked.connect(self._open_finding)
         fp_lay.addWidget(self.table)
 
         self.middle_tabs.addTab(findings_page, "Находки")
@@ -223,7 +239,7 @@ class AnalyzeTab(QWidget):
         self.hidden_table.verticalHeader().setVisible(False)
         self.hidden_table.verticalHeader().setDefaultSectionSize(34)
         self.hidden_table.itemSelectionChanged.connect(self._on_hidden_select)
-        self.hidden_table.doubleClicked.connect(self.open_in_editor)
+        self.hidden_table.doubleClicked.connect(self._open_finding)
         hp_lay.addWidget(self.hidden_table)
 
         self.middle_tabs.addTab(hidden_page, "Скрытые (0)")
@@ -419,29 +435,37 @@ class AnalyzeTab(QWidget):
 
         for p in valid:
             try:
-                text = Path(p).read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+                path = Path(p).resolve()
+                text = _read_log(path)
             except Exception as e:
                 skipped.append((p, str(e)))
                 continue
-            name = Path(p).name
+            name = attachment_name(path.name)
             meta = extract_metadata(name, text)
-            
-            existing = next((f for f in self.app.files if f.name == name), None)
-            
+            existing = next((f for f in self.app.files if f.path == path), None)
             if existing:
-                existing.content = text
-                existing.path = Path(p)
+                if existing.content != text:
+                    existing.content = text
+                    if existing.name in self._viewer_windows:
+                        self._viewer_windows[existing.name].set_content(text)
                 existing.metadata = meta
                 loaded = existing
             else:
+                # Two different tickets can both contain a file called main.log.
+                names = {f.name.casefold() for f in self.app.files}
+                original = Path(name)
+                number = 1
+                while name.casefold() in names:
+                    number += 1
+                    name = f"{original.stem} ({number}){original.suffix}"
                 loaded = LoadedFile(
-                    name=name, content=text, path=Path(p), metadata=meta,
+                    name=name, content=text, path=path, metadata=meta,
                 )
                 self.app.files.append(loaded)
 
             if first_loaded is None:
                 first_loaded = loaded
-            target_name = name
+            target_name = first_loaded.name if auto_open else loaded.name
 
         self.refresh_files()
 
@@ -495,6 +519,8 @@ class AnalyzeTab(QWidget):
             item = QListWidgetItem(label)
             item.setData(Qt.UserRole, lf.name)
             tooltip = format_metadata(lf.metadata or {})
+            if lf.path:
+                tooltip = f"{tooltip}\n{lf.path}".strip()
             if tooltip:
                 item.setToolTip(tooltip)
             self.files_list.addItem(item)
@@ -598,8 +624,6 @@ class AnalyzeTab(QWidget):
         self.run_analysis()
 
     def run_analysis(self):
-        for lf in self.app.files:
-            lf.content = "\n".join(lf.content.splitlines())
         prev_key = None
         if self.current:
             prev_key = (self.current.rule_id,
@@ -617,15 +641,16 @@ class AnalyzeTab(QWidget):
         self.app.update_status()
 
     def _restore_selection(self, key: tuple):
-        for row in range(self.table.rowCount()):
-            item = self.table.item(row, COL_ICON)
+        table = self.hidden_table if self.middle_tabs.currentIndex() == 1 else self.table
+        for row in range(table.rowCount()):
+            item = table.item(row, COL_ICON)
             if not item:
                 continue
             finding = self._finding_by_id(item.data(Qt.UserRole))
             if finding and (finding.rule_id, finding.file_name,
                             finding.signature) == key:
-                self.table.selectRow(row)
-                self.table.scrollToItem(item, QAbstractItemView.PositionAtCenter)
+                table.selectRow(row)
+                table.scrollToItem(item, QAbstractItemView.PositionAtCenter)
                 return
         self._clear_details()
 
@@ -736,6 +761,12 @@ class AnalyzeTab(QWidget):
         if self.current and self.current.faq_link:
             QDesktopServices.openUrl(QUrl(self.current.faq_link))
 
+    def _open_finding(self, index):
+        finding = self._finding_by_id(index.siblingAtColumn(COL_ICON).data(Qt.UserRole))
+        if finding:
+            self._show_finding(finding)
+            self.open_in_editor()
+
     def open_in_editor(self):
         f = self.current
         if f:
@@ -767,15 +798,11 @@ class AnalyzeTab(QWidget):
     def _show_viewer(self, file_name: str, content: str, pos: int, length: int):
         if file_name in self._viewer_windows:
             win = self._viewer_windows[file_name]
-            
-            win.editor.load_lines(content.splitlines())
-            
+            win.set_content(content, pos, length)
             if win.isMinimized():
                 win.showNormal()
             win.raise_()
             win.activateWindow()
-            if pos > 0:
-                win._jump(pos, length)
             return
 
         win = FileViewerWindow(
@@ -783,8 +810,8 @@ class AnalyzeTab(QWidget):
             on_create_rule=self._create_rule_from_text,
         )
         win.setAttribute(Qt.WA_DeleteOnClose)
-        win.destroyed.connect(lambda: self._viewer_windows.pop(file_name, None))
-        
+        win.closed.connect(lambda: self._viewer_windows.pop(file_name, None))
+
         self._viewer_windows[file_name] = win
         win.show()
 

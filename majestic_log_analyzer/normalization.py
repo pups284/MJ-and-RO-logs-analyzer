@@ -1,6 +1,8 @@
 from __future__ import annotations
 import re
 
+from .bridge import attachment_name
+
 _RE_TS_FULL  = re.compile(r"\[\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\]")
 _RE_TS_SHORT = re.compile(r"\[\d{1,2}:\d{2}:\d{2}(?:\.\d+)?\]")
 _RE_TS_BARE  = re.compile(r"\b\d{1,2}:\d{2}:\d{2}(?:\.\d+)?\b")
@@ -22,7 +24,7 @@ def normalize_signature(s: str) -> str:
 
 
 def detect_log_type(name: str) -> str:
-    n = name.lower()
+    n = attachment_name(name).lower()
     if n in ("main.log", "main.old.log") or n.startswith("main"):
         return "main"
     if "patcher" in n:
@@ -37,19 +39,21 @@ def detect_log_type(name: str) -> str:
 
 
 def extract_context(content: str, idx: int, length: int) -> str:
-    lines = content.splitlines(keepends=True)
-    pos = 0
-    line_idx = 0
-    for i, ln in enumerate(lines):
-        if pos + len(ln) >= idx:
-            line_idx = i
+    # Include the matching line and two neighbors on either side. An offset
+    # immediately after a newline belongs to the next line.
+    start = idx
+    end = idx + max(0, length - 1)
+    for _ in range(3):
+        start = content.rfind("\n", 0, start)
+        if start < 0:
             break
-        pos += len(ln)
-        
-    start = max(0, line_idx - 2)
-    end = min(len(lines), line_idx + 3)
-    
-    return "".join(lines[start:end]).replace("\r", "")
+    for _ in range(3):
+        end = content.find("\n", end)
+        if end < 0:
+            end = len(content)
+            break
+        end += 1
+    return content[start + 1:end].replace("\r", "")
 
 SESSION_MARKER = "(startup)"
 

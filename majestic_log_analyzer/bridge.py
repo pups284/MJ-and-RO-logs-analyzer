@@ -64,6 +64,11 @@ def is_image_name(name: str) -> bool:
     return Path(name).suffix.lower() in IMAGE_EXTENSIONS
 
 
+def attachment_name(name: str) -> str:
+    """Strip only the temporary prefix added by materialize()."""
+    return re.sub(r"^bridge_[0-9a-f]{32}_", "", name, count=1)
+
+
 def is_log_name(name: str) -> bool:
     lowered = (name or "").lower()
     if Path(lowered).suffix in ALLOWED_EXTENSIONS:

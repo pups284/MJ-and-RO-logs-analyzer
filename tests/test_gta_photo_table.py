@@ -2,7 +2,7 @@ import unittest
 
 from majestic_log_analyzer.gta_photos import (
     ExplorerTable, check_rows, detect_folder, explorer_table, merge_rows, read_rows, recover_sizes,
-    size_crop,
+    keep_name_column, repair_names, size_crop,
 )
 
 
@@ -15,6 +15,83 @@ def marked(rows):
 
 
 class ExplorerTableTests(unittest.TestCase):
+    def test_ukrainian_headers_and_stock_names_with_ocr_damage(self):
+        words = [
+            word("Ім’я", 100, 8), word("Дата", 280, 8), word("Тип", 420, 8), word("Розмір", 540, 8),
+            word("version.tn", 100, 32), word("Файл TXT", 420, 32),
+            word("GFSDK_TXAA AlphaRes01ve.win64.d11", 100, 56),
+            word("GTA5.exe", 100, 80), word("PlayGTAV.exe", 100, 104),
+            word("version.tn", 100, 128), word("Файл TN", 420, 128),
+            word("ReShade", 100, 152), word("Файл LOG7", 420, 152),
+            word("ReShade", 100, 176), word("LOG6 File", 420, 176),
+        ]
+        table = explorer_table([(words, 1, 1)], 700, [])
+        self.assertIsNotNone(table)
+        rows = read_rows(words, table=table)
+        self.assertEqual([row.key for row in rows], [
+            "version", "gfsdk_txaa_alpharesolve.win64.dll", "gta5", "playgtav",
+            "version.tn", "reshade.log7", "reshade.log6",
+        ])
+
+    def test_first_rows_without_dates_survive_table_and_name_only_crops(self):
+        names = ["ReShade.log7", "R&ade.joø", "ReShade,log5", "ReShade.log4",
+                 "ReShadeJog3", "ReShadeJ092", "ReShade.log1", "ReShade.log",
+                 "PlayGTAV.exe", "opus.dll", "GTA5.exe", "dxgi.dll"]
+        words = [word(name, 100, 10 + i * 25) for i, name in enumerate(names)]
+        raw = read_rows(words)
+        cropped = keep_name_column(raw, [], 270)
+        self.assertIn("reshade.log7", marked(cropped))
+        for i in range(8, len(names)):
+            y = 10 + i * 25
+            words.extend([word("11.12.2026", 280, y), word("3 KB", 550, y)])
+        table = explorer_table([(words, 1, 1)], 650, raw)
+        self.assertIsNotNone(table)
+        rows = repair_names(read_rows(words, table=table))
+        self.assertEqual(marked(rows), {"dxgi.dll", "reshade.log"}
+                         | {f"reshade.log{i}" for i in range(1, 8)})
+
+    def test_another_extension_between_logs_is_not_renamed(self):
+        rows = read_rows([word(name, 100, 32 + i * 23) for i, name in enumerate(
+            ("ReShade.log3", "ReShade.ini", "ReShade.log1"))])
+        self.assertEqual(repair_names(rows)[1].key, "reshade.ini")
+
+    def test_hidden_update_keeps_size_and_type_in_either_scan_order(self):
+        table = ExplorerTable(100, 260, 380, 480, 585, 15, 10)
+        name = word("update", 100, 32)
+        with_type = read_rows([name, word("Файл RPF", 390, 32)], table=table)
+        with_size = read_rows([name, word("1\u202f700\u00a0090 КБ", 500, 32)], table=table)
+        for a, b in ((with_type, with_size), (with_size, with_type)):
+            row, = merge_rows(a, b)
+            self.assertEqual((row.key, row.size_kb), ("update.rpf", 1700090))
+            self.assertEqual(marked([row]), {"update.rpf"})
+
+    def test_rockstar_files_in_root_without_other_store_markers(self):
+        table = ExplorerTable(100, 440, 580, 690, 790, 15, 10)
+        words = [word(name, 100, 32 + index * 21) for index, name in enumerate(
+            ("GTA5.exe", "PlayGTAV.exe", "index.bin", "uninstall.exe", "mods")
+        )]
+        self.assertEqual(marked(read_rows(words, table=table)), {"mods"})
+        words.append(word("steam_api64.dll", 100, 137))
+        self.assertIn("uninstall.exe", marked(read_rows(words, table=table)))
+
+    def test_api_set_dlls_and_launcher_helpers_with_ocr_variants(self):
+        table = ExplorerTable(100, 440, 580, 690, 790, 15, 10)
+        names = [
+            "8attIEye", "mods", "bink2w64.dll", "api-rns-win-core-console-II-I-O.dII",
+            "api-ms-win-core-processenvironment-ll...", "RockstarSteamHeIper.exe",
+            "RockstarXboxHeIper.dII", "PlayGTAV.exe",
+        ]
+        words = [word(name, 100, 32 + index * 21) for index, name in enumerate(names)]
+        rows = read_rows(words, table=table)
+        clean_helpers = read_rows([
+            word("RockstarSteamHelper.exe", 100, 32 + 5 * 21),
+            word("RockstarXboxHelper.dll", 100, 32 + 6 * 21),
+        ], table=table)
+        self.assertEqual(marked(merge_rows(rows, clean_helpers)), {
+            "mods", "api-ms-win-core-console-ii-i-o.dll", "api-ms-win-core-processenvironment-ll",
+            "rockstarsteamhelper.exe", "rockstarxboxhelper.dll",
+        })
+
     def test_update_sizes_stay_in_their_column_and_row(self):
         words = [
             word("common", 95, 10), word("update", 420, 10),

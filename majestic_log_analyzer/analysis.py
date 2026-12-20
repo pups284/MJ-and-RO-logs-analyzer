@@ -64,7 +64,7 @@ def rule_matches(rule: Rule, lower: str, content: str):
             signature = ctx.split("\n", 1)[0][:200]
             return ctx, signature, match.start(), match.end() - match.start()
 
-    primary = (rule.all_of or rule.any_of or [""])[0]
+    primary = next((s for s in rule.all_of or rule.any_of if s and s.lower() in lower), "")
     if not primary:
         return None
 

@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import re
+from array import array
+from bisect import bisect_right
 from typing import Callable, Optional
 
 from PySide6.QtCore import (
@@ -104,11 +107,11 @@ class MajesticLogHighlighter(QSyntaxHighlighter):
             it = self.re_err.globalMatch(text)
             while it.hasNext():
                 m = it.next(); self.setFormat(m.capturedStart(), m.capturedLength(), self.fmt_err)
-        if "(" in text or "majestic" in low:
+        if "[" in text or "majestic" in low:
             it = self.re_tag.globalMatch(text)
             while it.hasNext():
                 m = it.next(); self.setFormat(m.capturedStart(), m.capturedLength(), self.fmt_tag)
-        if "true" in low or "ok" in low or "success" in low or "loaded" in low or "initialized" in low:
+        if "true" in low or "ok" in low or "success" in low or "loaded" in low or "initialized" in low or "completed" in low:
             it = self.re_ok.globalMatch(text)
             while it.hasNext():
                 m = it.next(); self.setFormat(m.capturedStart(), m.capturedLength(), self.fmt_ok_txt)
@@ -116,10 +119,9 @@ class MajesticLogHighlighter(QSyntaxHighlighter):
             it = self.re_neutral.globalMatch(text)
             while it.hasNext():
                 m = it.next(); self.setFormat(m.capturedStart(), m.capturedLength(), self.fmt_neutral)
-        if "ru" in low or "miami" in low or "tverskoy" in low:
-            it = self.re_server.globalMatch(text)
-            while it.hasNext():
-                m = it.next(); self.setFormat(m.capturedStart(), m.capturedLength(), self.fmt_server)
+        it = self.re_server.globalMatch(text)
+        while it.hasNext():
+            m = it.next(); self.setFormat(m.capturedStart(), m.capturedLength(), self.fmt_server)
 
 
 def _minimap_line_color(text: str) -> str:
@@ -291,10 +293,12 @@ class LazyLogEditor(QPlainTextEdit):
     CHUNK_SIZE = 20000
     JUMP_BACK = 3000
     JUMP_AHEAD = 6000
+    window_changed = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._all_lines: list[str] = []
+        self._content = ""
+        self._starts = array("Q", [0])
         self._loaded_start = 0
         self._loaded_end = 0
         self._max_line_length = 100
@@ -316,107 +320,177 @@ class LazyLogEditor(QPlainTextEdit):
         line_height = max(1, self.fontMetrics().lineSpacing())
         return max(1, self.viewport().height() // line_height)
 
+    def load_content(self, content: str) -> None:
+        # Keep a compact line index over the same text that the analyzer searched.
+        self._content = content
+        starts = array("Q", [0])
+        longest = 100
+        for match in re.finditer("\n", content):
+            longest = max(longest, match.start() - starts[-1])
+            starts.append(match.end())
+        self._starts = starts
+        self._max_line_length = max(longest, len(content) - starts[-1])
+        self._replace_window(0, min(len(starts), self.CHUNK_SIZE))
+
+    def _line_text(self, start: int, end: int) -> str:
+        stop = self._starts[end] - 1 if end < len(self._starts) else len(self._content)
+        return self._content[self._starts[start]:stop]
+
     def _replace_window(self, start: int, end: int) -> None:
         self._is_loading = True
         try:
-            self.setPlainText("\n".join(self._all_lines[start:end]))
             self._loaded_start = start
             self._loaded_end = end
+            self.setPlainText(self._line_text(start, end))
         finally:
             self._is_loading = False
+        self.window_changed.emit()
 
-    def load_lines(self, lines: list[str]) -> None:
-        self._all_lines = lines
-        self._max_line_length = max(100, max(map(len, lines), default=0))
-        self._replace_window(0, min(len(lines), self.CHUNK_SIZE))
-        self.moveCursor(QTextCursor.Start)
+    def _file_offset(self, position: int) -> int:
+        # QTextCursor offsets count UTF-16 code units. Python indexes code points.
+        block = self.document().findBlock(position)
+        units = position - block.position()
+        prefix = block.text().encode("utf-16-le")[:2 * units]
+        return self._starts[self._loaded_start + block.blockNumber()] + len(prefix.decode("utf-16-le", "ignore"))
 
-    def _char_to_line(self, char_pos: int) -> tuple[int, int]:
-        if char_pos <= 0 or not self._all_lines:
-            return 0, 0
+    def _editor_offset(self, offset: int) -> int | None:
+        line = bisect_right(self._starts, offset) - 1
+        if not self._loaded_start <= line < self._loaded_end:
+            return None
+        block = self.document().findBlockByNumber(line - self._loaded_start)
+        prefix = self._content[self._starts[line]:offset]
+        return block.position() + len(prefix.encode("utf-16-le")) // 2
 
-        offset = 0
-        for index, line in enumerate(self._all_lines):
-            next_offset = offset + len(line) + 1
-            if char_pos < next_offset:
-                return index, char_pos - offset
-            offset = next_offset
+    def range_cursor(self, start: int, end: int) -> QTextCursor | None:
+        first, last = self._editor_offset(start), self._editor_offset(end)
+        if first is None or last is None:
+            return None
+        cursor = QTextCursor(self.document())
+        cursor.setPosition(first)
+        cursor.setPosition(last, QTextCursor.KeepAnchor)
+        return cursor
 
-        last = len(self._all_lines) - 1
-        return last, len(self._all_lines[last])
+    def select_range(self, start: int, end: int) -> None:
+        start = min(len(self._content), max(0, start))
+        end = min(len(self._content), max(start, end))
+        cursor = self.range_cursor(start, end)
+        if cursor is None:
+            first = bisect_right(self._starts, start) - 1
+            last = bisect_right(self._starts, end) - 1
+            self._replace_window(max(0, first - self.JUMP_BACK),
+                                 min(len(self._starts), last + self.JUMP_AHEAD))
+            cursor = self.range_cursor(start, end)
+        self.setTextCursor(cursor)
+        self.centerCursor()
 
-    def jump_to_char(self, char_pos: int) -> int:
-        line_index, line_offset = self._char_to_line(char_pos)
-        start = max(0, line_index - self.JUMP_BACK)
-        end = min(len(self._all_lines), line_index + self.JUMP_AHEAD)
-        self._replace_window(start, end)
+    def find_in_log(self, text: str, *, backward: bool, case_sensitive: bool) -> bool:
+        cursor = self.textCursor()
+        offset = self._file_offset(cursor.selectionStart() if backward else cursor.selectionEnd())
+        pattern = re.compile(re.escape(text), 0 if case_sensitive else re.IGNORECASE)
+        if backward:
+            match = self._previous_match(pattern, offset)
+            if match is None:
+                match = self._previous_match(pattern, len(self._content))
+        else:
+            match = pattern.search(self._content, offset) or pattern.search(self._content)
+        if match is None:
+            return False
+        self.select_range(*match.span())
+        return True
 
-        local_line_index = line_index - start
-        block = self.document().findBlockByNumber(local_line_index)
-        if not block.isValid():
-            return 0
-            
-        line_text = self._all_lines[line_index]
-        prefix_text = line_text[:line_offset]
-        
-        utf16_offset = len(prefix_text.encode('utf-16-le')) // 2
-        
-        return block.position() + utf16_offset
+    def _previous_match(self, pattern: re.Pattern, end: int) -> re.Match | None:
+        # Search chunks from the end without collecting matches for the entire log.
+        while end:
+            line = bisect_right(self._starts, end - 1) - 1
+            start = self._starts[max(0, line - 1023)]
+            last = None
+            for match in pattern.finditer(self._content, start, end):
+                last = match
+            if last is not None:
+                return last
+            end = start
+        return None
+
+    def keyPressEvent(self, event):
+        if event.matches(QKeySequence.SelectAll):
+            self.selectAll()
+        elif event.matches(QKeySequence.MoveToEndOfDocument):
+            self.select_range(len(self._content), len(self._content))
+        elif event.matches(QKeySequence.MoveToStartOfDocument):
+            self.select_range(0, 0)
+        else:
+            super().keyPressEvent(event)
+
+    def selectAll(self):
+        if self._loaded_start or self._loaded_end < len(self._starts):
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                self._replace_window(0, len(self._starts))
+            finally:
+                QApplication.restoreOverrideCursor()
+        super().selectAll()
+
+    def contextMenuEvent(self, event):
+        menu = self.createStandardContextMenu(event.pos())
+        for action in menu.actions():
+            if action.objectName() == "select-all":
+                # The native action calls the C++ slot, bypassing selectAll above.
+                replacement = menu.addAction(action.text(), self.selectAll)
+                replacement.setEnabled(bool(self._content))
+                menu.insertAction(action, replacement)
+                menu.removeAction(action)
+                break
+        menu.exec(event.globalPos())
+        menu.deleteLater()
 
     def _append_lines(self) -> None:
-        end = min(len(self._all_lines), self._loaded_end + self.CHUNK_SIZE)
+        end = min(len(self._starts), self._loaded_end + self.CHUNK_SIZE)
         if end == self._loaded_end:
             return
-        chunk = "\n".join(self._all_lines[self._loaded_end:end])
         cursor = QTextCursor(self.document())
         cursor.movePosition(QTextCursor.End)
-        cursor.insertText("\n" + chunk)
+        current = self.textCursor()
+        position, anchor = current.position(), current.anchor()
+        touches_end = current.selectionEnd() == cursor.position()
+        cursor.insertText("\n" + self._line_text(self._loaded_end, end))
         self._loaded_end = end
+        # A cursor at the exact chunk boundary follows inserted text by default.
+        # Keep the caret and selection out of the newly appended lines.
+        if touches_end:
+            current.setPosition(anchor)
+            current.setPosition(position, QTextCursor.KeepAnchor)
+            self.setTextCursor(current)
 
     def _prepend_lines(self) -> None:
         start = max(0, self._loaded_start - self.CHUNK_SIZE)
         if start == self._loaded_start:
             return
-
         added = self._loaded_start - start
-        chunk = "\n".join(self._all_lines[start:self._loaded_start]) + "\n"
         scrollbar = self.verticalScrollBar()
         old_value = scrollbar.value()
-
-        self._is_loading = True
-        try:
-            cursor = QTextCursor(self.document())
-            cursor.movePosition(QTextCursor.Start)
-            cursor.insertText(chunk)
-            self._loaded_start = start
-            scrollbar.setValue(old_value + added)
-        finally:
-            self._is_loading = False
+        cursor = QTextCursor(self.document())
+        cursor.insertText(self._line_text(start, self._loaded_start) + "\n")
+        self._loaded_start = start
+        scrollbar.setValue(old_value + added)
 
     def _on_scroll(self, value: int) -> None:
         if self._is_loading:
             return
 
         scrollbar = self.verticalScrollBar()
-        if (value >= scrollbar.maximum() - 100
-                and self._loaded_end < len(self._all_lines)):
-            self._load_next_chunk()
-        elif value <= 100 and self._loaded_start > 0:
-            self._load_prev_chunk()
-
-    def _load_next_chunk(self) -> None:
         self._is_loading = True
         try:
-            scrollbar = self.verticalScrollBar()
-            was_at_bottom = scrollbar.value() >= scrollbar.maximum() - 20
-            self._append_lines()
-            if was_at_bottom:
-                scrollbar.setValue(scrollbar.maximum())
+            if value >= scrollbar.maximum() - 100 and self._loaded_end < len(self._starts):
+                # Stay at this boundary, otherwise a single scroll can skip a whole chunk.
+                self._append_lines()
+                scrollbar.setValue(value)
+            elif value <= 100 and self._loaded_start > 0:
+                self._prepend_lines()
+            else:
+                return
         finally:
             self._is_loading = False
-
-    def _load_prev_chunk(self) -> None:
-        self._prepend_lines()
+        self.window_changed.emit()
 
 
 class _LineNumberArea(QWidget):
@@ -451,7 +525,7 @@ class CodeEditor(LazyLogEditor):
         self._update_margins(0)
 
     def line_number_area_width(self) -> int:
-        digits = max(3, len(str(max(1, self.blockCount()))))
+        digits = max(3, len(str(len(self._starts))))
         return 14 + self.fontMetrics().horizontalAdvance("9") * digits
 
     def _update_margins(self, _):
@@ -511,9 +585,9 @@ class _FindBar(QWidget):
         lay.setSpacing(SPACE["sm"])
         self.edit = QLineEdit()
         self.edit.setPlaceholderText("Найти…")
-        self.edit.returnPressed.connect(self.find_next)
+        self.edit.textChanged.connect(self._query_changed)
         self.case_cb = QCheckBox("Aa")
-        self.case_cb.toggled.connect(self._refresh_highlight)
+        self.case_cb.toggled.connect(self._query_changed)
         self.info = QLabel("")
         self.info.setObjectName("DetailMeta")
         self.info.setMinimumWidth(80)
@@ -554,7 +628,8 @@ class _FindBar(QWidget):
         if cursor.hasSelection():
             sel = cursor.selectedText()
             if sel and "\u2029" not in sel: initial_text = sel
-        self.edit.setText(initial_text)
+        if initial_text:
+            self.edit.setText(initial_text)
         self.edit.selectAll()
         self.show()
         self.edit.setFocus()
@@ -565,10 +640,9 @@ class _FindBar(QWidget):
         self.dialog.set_find_selections([])
         self.editor.setFocus()
 
-    def _flags(self) -> QTextDocument.FindFlags:
-        flags = QTextDocument.FindFlags()
-        if self.case_cb.isChecked(): flags |= QTextDocument.FindCaseSensitively
-        return flags
+    def _query_changed(self):
+        self.info.clear()
+        self._refresh_highlight()
 
     def find_next(self): self._search(backward=False)
     def find_prev(self): self._search(backward=True)
@@ -579,37 +653,34 @@ class _FindBar(QWidget):
             self.dialog.set_find_selections([])
             self.info.setText("")
             return
-        flags = self._flags()
-        if backward: flags |= QTextDocument.FindBackward
-        found = self.editor.find(text, flags)
-        if not found:
-            cursor = self.editor.textCursor()
-            cursor.movePosition(QTextCursor.End if backward else QTextCursor.Start)
-            self.editor.setTextCursor(cursor)
-            found = self.editor.find(text, flags)
-        if found: self.info.setText("")
-        else: self.info.setText("Не найдено")
+        found = self.editor.find_in_log(text, backward=backward, case_sensitive=self.case_cb.isChecked())
+        self.info.setText("" if found else "Не найдено")
         self._refresh_highlight()
 
     def _refresh_highlight(self):
         text = self.edit.text()
-        if not text:
+        if not text or self.isHidden():
             self.dialog.set_find_selections([])
             return
         sels = []
-        flags = self._flags()
-        cursor = QTextCursor(self.editor.document())
-        cursor.movePosition(QTextCursor.Start)
-        while True:
-            found = self.editor.document().find(text, cursor, flags)
-            if found.isNull(): break
+        flags = QTextDocument.FindFlags()
+        if self.case_cb.isChecked():
+            flags |= QTextDocument.FindCaseSensitively
+        doc = self.editor.document()
+        first = self.editor.firstVisibleBlock()
+        last = first.blockNumber() + self.editor.visible_line_count() + 2
+        cursor = QTextCursor(first)
+        fmt = QTextCharFormat()
+        tokens = theme_tokens(QApplication.instance().property("theme") or "dark")
+        fmt.setBackground(QColor(tokens["code_selection_bg"]))
+        fmt.setForeground(QColor(tokens["code_selection_text"]))
+        # Highlight only the viewport. A common character can occur millions of times.
+        while len(sels) < 1000:
+            found = doc.find(text, cursor, flags)
+            if found.isNull() or found.blockNumber() > last:
+                break
             sel = QTextEdit.ExtraSelection()
             sel.cursor = found
-            fmt = QTextCharFormat()
-            theme = QApplication.instance().property("theme") or "dark"
-            tokens = theme_tokens(theme)
-            fmt.setBackground(QColor(tokens["code_selection_bg"]))
-            fmt.setForeground(QColor(tokens["code_selection_text"]))
             sel.format = fmt
             sels.append(sel)
             cursor = found
@@ -617,6 +688,8 @@ class _FindBar(QWidget):
 
 
 class FileViewerWindow(QMainWindow):
+    closed = Signal()
+
     def __init__(self, file_name: str, content: str, pos: int, length: int,
                  on_create_rule: Optional[Callable[[str], None]] = None):
         super().__init__()
@@ -651,9 +724,9 @@ class FileViewerWindow(QMainWindow):
         file_box.addWidget(fname)
         head.addLayout(file_box, 1)
 
-        pos_label = QLabel(f"ПОЗИЦИЯ {pos}")
-        pos_label.setObjectName("StatCaption")
-        head.addWidget(pos_label, 0, Qt.AlignTop)
+        self.pos_label = QLabel()
+        self.pos_label.setObjectName("StatCaption")
+        head.addWidget(self.pos_label, 0, Qt.AlignTop)
 
         self.chk_minimap = QCheckBox("Миникарта")
         self.chk_minimap.setChecked(True)
@@ -665,11 +738,6 @@ class FileViewerWindow(QMainWindow):
         self.editor.setFont(_pick_mono_font())
         self.editor.setUndoRedoEnabled(False)
         self.chk_minimap.toggled.connect(self.editor.set_minimap_enabled)
-
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        lines = content.splitlines()
-        self.editor.load_lines(lines)
-        QApplication.restoreOverrideCursor()
 
         editor_card = card_frame()
         ec = QVBoxLayout(editor_card)
@@ -701,9 +769,9 @@ class FileViewerWindow(QMainWindow):
         btn_find.setObjectName("Ghost")
         btn_find.clicked.connect(self._open_find_bar)
 
-        btn_jump = bb.addButton("Перейти к сигнатуре", QDialogButtonBox.ActionRole)
-        btn_jump.setObjectName("Ghost")
-        btn_jump.clicked.connect(lambda: self._jump(pos, length))
+        self.btn_jump = bb.addButton("Перейти к сигнатуре", QDialogButtonBox.ActionRole)
+        self.btn_jump.setObjectName("Ghost")
+        self.btn_jump.clicked.connect(self._jump)
 
         if on_create_rule is not None:
             btn_new = bb.addButton("Создать правило из выделения", QDialogButtonBox.ActionRole)
@@ -714,7 +782,7 @@ class FileViewerWindow(QMainWindow):
         btn_close.setObjectName("Ghost")
         bb.rejected.connect(self.close)
 
-        info_text = "Подсвечено место, где сработала сигнатура. Ctrl+F — поиск, F3/Shift+F3 — вперёд/назад."
+        info_text = "Ctrl+F — поиск, F3/Shift+F3 — вперёд/назад."
         if on_create_rule is not None:
             info_text += " Выделите нужный фрагмент и нажмите «Создать правило из выделения»."
         info = QLabel(info_text)
@@ -731,10 +799,25 @@ class FileViewerWindow(QMainWindow):
         self._base_selections: list[QTextEdit.ExtraSelection] = []
         self._find_selections: list[QTextEdit.ExtraSelection] = []
 
-        if pos > 0:
-            QTimer.singleShot(100, self, lambda: self._jump(pos, length))
+        self.editor.window_changed.connect(self._refresh_selections)
+        self.set_content(content, pos, length)
+
+    def set_content(self, content: str, pos: int = 0, length: int = 0):
+        self._signature = (pos, pos + length) if length > 0 else None
+        self.pos_label.setText(f"ПОЗИЦИЯ {pos}" if self._signature else "")
+        self.btn_jump.setEnabled(self._signature is not None)
+        self.find_bar.info.clear()
+        if content is not self.editor._content or not self.editor._loaded_end:
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                self.editor.load_content(content)
+            finally:
+                QApplication.restoreOverrideCursor()
+        if self._signature:
+            self._jump()
         else:
-            self.editor.moveCursor(QTextCursor.Start)
+            self.editor.select_range(0, 0)
+            self._refresh_selections()
 
     def _attach_highlighter(self):
         if self._highlighter is None:
@@ -744,6 +827,8 @@ class FileViewerWindow(QMainWindow):
             self._highlight_timer.start()
 
     def _refresh_visible_highlight(self):
+        if self.find_bar.isVisible():
+            self.find_bar._refresh_highlight()
         if self._highlighter is None:
             return
         block = self.editor.firstVisibleBlock()
@@ -766,33 +851,24 @@ class FileViewerWindow(QMainWindow):
     def _open_find_bar(self):
         self.find_bar.open_bar()
 
-    def _jump(self, pos: int, length: int):
-        rel_pos = self.editor.jump_to_char(pos)
-        
-        doc_len = max(0, self.editor.document().characterCount() - 1)
-        start = max(0, min(rel_pos, doc_len))
-        
-        cursor = self.editor.textCursor()
-        cursor.setPosition(start)
-        
-        end = min(start + max(length, 1), doc_len)
-        cursor.setPosition(end, QTextCursor.KeepAnchor)
-        
-        self.editor.setTextCursor(cursor)
-        self.editor.centerCursor()
+    def _refresh_selections(self):
+        self._base_selections = []
+        if self._signature:
+            cursor = self.editor.range_cursor(*self._signature)
+            if cursor is not None:
+                sel = QTextEdit.ExtraSelection()
+                sel.cursor = cursor
+                tokens = theme_tokens(QApplication.instance().property("theme") or "dark")
+                sel.format.setBackground(QColor(tokens["code_selection_bg"]))
+                sel.format.setForeground(QColor(tokens["code_selection_text"]))
+                self._base_selections.append(sel)
+        self.find_bar._refresh_highlight()
 
-        sel = QTextEdit.ExtraSelection()
-        sel.cursor = cursor
-        fmt = QTextCharFormat()
-        theme = QApplication.instance().property("theme") or "dark"
-        tokens = theme_tokens(theme)
-        fmt.setBackground(QColor(tokens["code_selection_bg"]))
-        fmt.setForeground(QColor(tokens["code_selection_text"]))
-        sel.format = fmt
-        self._base_selections = [sel]
-        self._find_selections = []
-        self._apply_extra_selections()
-        self._attach_highlighter()
+    def _jump(self):
+        if self._signature is None:
+            return
+        self.editor.select_range(*self._signature)
+        self._refresh_selections()
         self._highlight_timer.start()
         self.editor.setFocus()
 
@@ -821,13 +897,20 @@ class FileViewerWindow(QMainWindow):
             self._attach_highlighter()
         if getattr(self, "editor", None) is not None:
             self.editor._minimap.update()
-        if getattr(self, "find_bar", None) is not None and self.find_bar.isVisible():
-            self.find_bar._refresh_highlight()
+        if hasattr(self, "_signature"):
+            self._refresh_selections()
 
     def showEvent(self, event):
         super().showEvent(event)
         apply_dark_title_bar(self)
+        if self.editor.textCursor().hasSelection():
+            self.editor.centerCursor()
         QTimer.singleShot(300, self, self._attach_highlighter)
+
+    def closeEvent(self, event):
+        super().closeEvent(event)
+        if event.isAccepted():
+            self.closed.emit()
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key_Escape and self.find_bar.isVisible():

@@ -7,19 +7,19 @@ from statistics import median
 from tempfile import TemporaryDirectory
 
 from PySide6.QtCore import (
-    QEvent, QObject, QPointF, QRect, QRectF, QRunnable, QSize, QSignalBlocker, Qt, QThreadPool, Signal,
+    QEvent, QObject, QRect, QRectF, QRunnable, QSize, QSignalBlocker, Qt, QThreadPool, Signal,
 )
 from PySide6.QtGui import QColor, QImage, QImageReader, QKeySequence, QPainter, QPen, QShortcut, QTransform
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QFileDialog, QHBoxLayout, QInputDialog, QLabel,
-    QListWidget, QListWidgetItem, QPushButton, QScrollArea, QSplitter, QVBoxLayout, QWidget,
+    QListWidget, QListWidgetItem, QPushButton, QScrollArea, QSplitter, QStyledItemDelegate, QVBoxLayout, QWidget,
 )
 
-from ..bridge import IMAGE_EXTENSIONS, MAX_FILE_BYTES, is_image_name
+from ..bridge import IMAGE_EXTENSIONS, MAX_FILE_BYTES, attachment_name, is_image_name
 from ..gta_photos import (
     KNOWN, ExplorerTable, PhotoRow, check_rows, confirm_names, correct_row_name, detect_folder,
     explorer_row_centers, explorer_table, explorer_table_crop, identify_hidden_update,
-    keep_name_column, merge_rows, name_crop,
+    keep_name_column, merge_rows, missing_edge_rows, name_crop,
     read_rows, recover_sizes, remove_icon_duplicates, repair_names, size_crop,
 )
 from ..style import SPACE
@@ -76,7 +76,8 @@ def _smooth_names(image: QImage, factor: float) -> QImage:
 
 
 def _scan_name_strips(image: QImage, left: int, right: int, rows: list[PhotoRow], work: Path,
-                      table: ExplorerTable | None) -> list[PhotoRow]:
+                      table: ExplorerTable | None,
+                      scans: list[tuple[list[dict], float, float]]) -> list[PhotoRow]:
     if not rows:
         return []
     height = median(row.rect[3] for row in rows)
@@ -87,18 +88,22 @@ def _scan_name_strips(image: QImage, left: int, right: int, rows: list[PhotoRow]
                if row.doubtful or (row.key not in KNOWN and not row.confirmed)
                or (row.key == "x64" and any(other.key.startswith("x64") and other.key.endswith(".rpf")
                                             for other in rows[max(0, i - 1):i + 2]))]
-    if grid:
-        targets.extend((x, y) for x, y in grid[0] if all(abs(y - cy) > pitch / 3 for _, cy in centers))
+    gaps = [(x, y) for x, y in grid[0] if all(abs(y - cy) > pitch / 3 for _, cy in centers)] if grid else []
+    if grid and table:
+        gaps.extend(missing_edge_rows(centers, pitch, table, scans))
+    targets.extend(gaps)
     if not targets:
         return []
+    original = image
     image = image.convertToFormat(QImage.Format_Grayscale8)
     samples = [image.pixelColor(max(left, right - 3), y).red()
                for y in range(0, image.height(), max(1, image.height() // 10))]
     if sum(samples) < len(samples) * 128:
         image.invertPixels()
     slot_height, strip_height, padding = 72, 48, 12
-    source_height = round(pitch * .78)
+    source_height = max(1, round(pitch * .78))
     output = []
+    column_left = left
     for start in range(0, len(targets), 32):
         strips = []
         for x, y in targets[start:start + 32]:
@@ -114,7 +119,9 @@ def _scan_name_strips(image: QImage, left: int, right: int, rows: list[PhotoRow]
         painter.setRenderHint(QPainter.SmoothPixmapTransform)
         for i, (left, top, width, scaled_width) in enumerate(strips):
             part = image.copy(left, top, width, source_height)
-            part = _stretch_contrast(_smooth_names(part, max(1.3, min(3.2, pitch / 30))))
+            if pitch >= 26:
+                part = _smooth_names(part, max(1.3, min(3.2, pitch / 30)))
+            part = _stretch_contrast(part)
             painter.drawImage(QRect(padding, i * slot_height + padding, scaled_width, strip_height), part)
         painter.end()
         atlas = atlas.convertToFormat(QImage.Format_Grayscale8)
@@ -138,6 +145,28 @@ def _scan_name_strips(image: QImage, left: int, right: int, rows: list[PhotoRow]
                     "w": word["w"] * sx, "h": word["h"] * sy,
                 })
             output = merge_rows(output, read_rows(words, table=table))
+    # A short filename can disappear in the batch even when its table row is visible.
+    for x, y in gaps:
+        if any(abs(y - (row.rect[1] + row.rect[3] / 2)) <= pitch / 3 for row in output):
+            continue
+        x = max(column_left, round(x - pitch * .16))
+        cell_height = max(1, round(.96 * pitch))
+        top = max(0, round(y - cell_height / 2))
+        cell_width = max(1, right - x)
+        short_width = min(cell_width, max(1, round(pitch * 3.4)))
+        for width in dict.fromkeys((cell_width, short_width)):
+            cell = original.copy(x, top, width, cell_height)
+            enlarged = cell.scaledToHeight(max(36, min(76, round(cell_height * 3.25))))
+            if not enlarged.save(str(work), "PNG"):
+                continue
+            recognized = recognize_text(work)
+            found = read_rows(recognized.words, enlarged.width() / cell.width(),
+                              enlarged.height() / cell.height(), x, top, table=table)
+            if width < cell_width:
+                found = [row for row in found if row.rect[0] + row.rect[2] < x + width - 2]
+            if found:
+                output = merge_rows(output, found)
+                break
     return output
 
 
@@ -169,6 +198,38 @@ class _PhotoPreview(QLabel):
         painter.end()
 
 
+class _MarkDelegate(QStyledItemDelegate):
+    def editorEvent(self, event, model, option, index):
+        if (event.type() == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton
+                and option.rect.contains(event.position().toPoint())
+                and index.flags() & Qt.ItemIsUserCheckable and index.flags() & Qt.ItemIsEnabled):
+            checked = index.data(Qt.CheckStateRole) in (Qt.Checked, Qt.Checked.value)
+            return model.setData(index, Qt.Unchecked if checked else Qt.Checked, Qt.CheckStateRole)
+        return super().editorEvent(event, model, option, index)
+
+
+def _marked_rectangles(rows: list[PhotoRow], selected: set[int]) -> list[QRectF]:
+    rectangles: list[QRectF] = []
+    grid = explorer_row_centers(rows)
+    previous = None
+    for index, row in enumerate(rows):
+        if index not in selected:
+            previous = None
+            continue
+        rect = QRectF(*row.rect)
+        if previous is not None:
+            glyph = max(previous.height(), rect.height())
+            limit = grid[1] * 1.35 if grid else 2.5 * glyph
+            distance = rect.center().y() - previous.center().y()
+            if 0 < distance <= limit and abs(rect.left() - previous.left()) <= 1.5 * glyph:
+                rectangles[-1] = rectangles[-1].united(rect)
+                previous = rect
+                continue
+        rectangles.append(rect)
+        previous = rect
+    return rectangles
+
+
 class _PhotoSignals(QObject):
     finished = Signal(object, object)
 
@@ -191,7 +252,8 @@ class _ReadPhoto(QRunnable):
                          contrast: bool = False, table: ExplorerTable | None = None):
                     size = QSize(source.size())
                     size.scale(edge, edge, Qt.KeepAspectRatio)
-                    scaled = (source.scaled(size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                    size = size.expandedTo(QSize(1, 1))
+                    scaled = (source.scaled(size, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
                               if size != source.size() else source)
                     if contrast:
                         scaled = _stretch_contrast(scaled.convertToFormat(QImage.Format_Grayscale8))
@@ -225,17 +287,23 @@ class _ReadPhoto(QRunnable):
                     matrix = QImage.trueMatrix(transform, image.width(), image.height())
                     to_original, _ = matrix.inverted()
                     if source is image:
-                        center = QPointF(image.width() / 2, image.height() / 2)
-                        shift = matrix.map(center) - center
                         words, sx, sy = first_scan
-                        initial_aligned = ([{**w, "x": w["x"] + shift.x() * sx,
-                                             "y": w["y"] + shift.y() * sy}
-                                            for w in words], sx, sy)
+                        aligned = []
+                        for w in words:
+                            rect = matrix.mapRect(QRectF(w["x"] / sx, w["y"] / sy,
+                                                         w["w"] / sx, w["h"] / sy))
+                            aligned.append(dict(text=w["text"], x=rect.x(), y=rect.y(),
+                                                w=rect.width(), h=rect.height()))
+                        initial_aligned = (aligned, 1, 1)
                     image = image.transformed(transform, Qt.SmoothTransformation)
                     source = image
                     edge = max(source.width(), source.height())
                     original, first_scan, _ = scan(source, min(edge, _OCR_EDGE))
                 alternate = min(edge * 3 // 2, _OCR_EDGE) if edge < 2000 else 1700
+                heights = [w["h"] / first_scan[2] for w in first_scan[0] if w["h"] > 0]
+                if heights and median(heights) < 10 and edge < 1400:
+                    # Small screenshots need more than a 1.5x pass to separate thin strokes.
+                    alternate = min(round(edge * 3.2), _OCR_EDGE)
                 alternate_rows, second_scan, _ = scan(source, alternate)
                 result.rows = merge_rows(original, alternate_rows)
                 scans = [first_scan, second_scan]
@@ -272,7 +340,7 @@ class _ReadPhoto(QRunnable):
                 if crop and crop[1] > crop[0]:
                     left, right = crop
                     result.rows = keep_name_column(result.rows, scans, right, table_top, table=layout)
-                    strips = _scan_name_strips(image, left, right, result.rows, work, layout)
+                    strips = _scan_name_strips(image, left, right, result.rows, work, layout, scans)
                     result.rows = merge_rows(result.rows, strips)
                     result.rows = identify_hidden_update(repair_names(remove_icon_duplicates(result.rows)))
                     if layout is None:
@@ -359,6 +427,7 @@ class PhotosTab(QWidget):
         self.findings = QListWidget()
         self.findings.setWordWrap(True)
         self.findings.setAccessibleName("Рамки на фото")
+        self.findings.setItemDelegate(_MarkDelegate(self.findings))
         self.findings.itemChanged.connect(self._toggle_finding)
         self.findings.itemDoubleClicked.connect(self._correct_name)
         side_layout.addWidget(QLabel("Рамки на фото"))
@@ -382,7 +451,7 @@ class PhotosTab(QWidget):
     def _append_photo(self, photo: Photo) -> int:
         index = len(self.photos)
         self.photos.append(photo)
-        self.files.addItem(Path(photo.path).name)
+        self.files.addItem(attachment_name(Path(photo.path).name))
         self.files.item(index).setToolTip(photo.path)
         job = _ReadPhoto(photo)
         job.signals.finished.connect(self._finished)
@@ -427,8 +496,9 @@ class PhotosTab(QWidget):
         for i, photo in enumerate(self.photos):
             if photo is started:
                 photo.rows, photo.error = result.rows, result.error
-                if self.files.currentRow() == i:
-                    self._select(i)
+                current = self.files.currentRow()
+                if current >= i:
+                    self._select(current)
                 return
 
     def _change_folder(self):
@@ -443,10 +513,7 @@ class PhotosTab(QWidget):
             return
         index, finding = item.data(Qt.UserRole)
         marked = item.checkState() == Qt.Checked
-        if marked == finding.mark:
-            photo.mark_overrides.pop(index, None)
-        else:
-            photo.mark_overrides[index] = marked
+        photo.mark_overrides[index] = marked
         self._render_marks(photo)
 
     def _correct_name(self, item: QListWidgetItem):
@@ -494,16 +561,23 @@ class PhotosTab(QWidget):
         else:
             folder = detect_folder(photo.rows) if photo.folder == "auto" else photo.folder
             if folder:
+                seen = self._earlier_marks(index, folder)
                 row_indexes = {id(row): i for i, row in enumerate(photo.rows)}
                 with QSignalBlocker(self.findings):
                     for finding in check_rows(photo.rows, folder):
-                        index = row_indexes[id(finding.row)]
+                        row_index = row_indexes[id(finding.row)]
                         entry = QListWidgetItem(f"{finding.row.name} — {finding.reason}")
-                        entry.setData(Qt.UserRole, (index, finding))
+                        entry.setData(Qt.UserRole, (row_index, finding))
                         entry.setFlags(entry.flags() | Qt.ItemIsUserCheckable)
-                        marked = photo.mark_overrides.get(index, finding.mark)
+                        key = (finding.row.key, finding.reason)
+                        repeated = finding.mark and key in seen
+                        marked = photo.mark_overrides.get(row_index, finding.mark and not repeated)
+                        if marked:
+                            seen.add(key)
                         entry.setCheckState(Qt.Checked if marked else Qt.Unchecked)
-                        tip = "Флажок показывает или скрывает рамку возле файла"
+                        tip = "Щёлкните по строке, чтобы показать или скрыть рамку возле файла"
+                        if repeated:
+                            tip = "Этот файл уже отмечен. Щёлкните, чтобы добавить рамку и здесь."
                         if not finding.mark and finding.row.key not in KNOWN:
                             tip += "\nДважды щёлкните по имени, чтобы его уточнить"
                         entry.setToolTip(tip)
@@ -514,35 +588,50 @@ class PhotosTab(QWidget):
                 message = "Папка не определена. Выберите её в списке выше."
         self.status.setText(message)
         self.copy.setEnabled(not self.rendered.isNull() and photo is not None
-                             and photo.rows is not None)
+                             and photo.rows is not None and not photo.error)
         self._refresh_preview()
+
+    def _earlier_marks(self, index: int, folder: str) -> set[tuple[str, str]]:
+        seen = set()
+        for photo in self.photos[:index]:
+            if not photo.rows or photo.error:
+                continue
+            previous_folder = detect_folder(photo.rows) if photo.folder == "auto" else photo.folder
+            if previous_folder != folder:
+                continue
+            row_indexes = {id(row): i for i, row in enumerate(photo.rows)}
+            for finding in check_rows(photo.rows, folder):
+                row_index = row_indexes[id(finding.row)]
+                if photo.mark_overrides.get(row_index, finding.mark):
+                    seen.add((finding.row.key, finding.reason))
+        return seen
 
     def _render_marks(self, photo: Photo):
         if photo.rows is None:
             return
         folder = detect_folder(photo.rows) if photo.folder == "auto" else photo.folder
-        marked = []
+        selected = set()
         pending = 0
         for i in range(self.findings.count()):
             entry = self.findings.item(i)
-            _, finding = entry.data(Qt.UserRole)
+            index, finding = entry.data(Qt.UserRole)
             if entry.checkState() == Qt.Checked:
-                marked.append(finding.row.rect)
+                selected.add(index)
             elif not finding.mark:
                 pending += 1
+        marked = _marked_rectangles(photo.rows, selected)
         self.rendered = self.original
         if marked and not self.original.isNull():
             self.rendered = self.original.convertToFormat(QImage.Format_ARGB32)
             painter = QPainter(self.rendered)
-            for position in marked:
-                rect = QRectF(*position)
-                thickness = max(2, min(6, rect.height() / 4))
-                painter.setPen(QPen(QColor("#FF2525"), thickness))
-                margin = thickness + 1
+            thickness = max(2, min(6, median(photo.rows[i].rect[3] for i in selected) / 4))
+            painter.setPen(QPen(QColor("#FF2525"), thickness))
+            margin = thickness + 1
+            bounds = QRectF(self.rendered.rect()).adjusted(
+                thickness / 2, thickness / 2, -thickness / 2, -thickness / 2
+            )
+            for rect in marked:
                 rect.adjust(-margin, -margin, margin, margin)
-                bounds = QRectF(self.rendered.rect()).adjusted(
-                    thickness / 2, thickness / 2, -thickness / 2, -thickness / 2
-                )
                 painter.drawRect(rect.intersected(bounds))
             painter.end()
         title = "Корневая папка GTA V" if folder == "root" else "Папка update"

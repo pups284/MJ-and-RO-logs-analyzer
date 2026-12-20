@@ -18,36 +18,46 @@ ROOT_FILES = set("""
 """.split()) | {f"x64{letter}.rpf" for letter in "abcdefghijklmnopqrstuvw"}
 UPDATE_FILES = {"update.rpf", "update2.rpf"}
 UPDATE_ENTRIES = UPDATE_FILES | {"x64"}
-KNOWN = ROOT_FILES | UPDATE_FILES
+ROCKSTAR_ROOT_FILES = {"index.bin", "uninstall.exe"}
+KNOWN = ROOT_FILES | UPDATE_FILES | ROCKSTAR_ROOT_FILES
 EXPECTED_KB = {"common.rpf": 27056, "update.rpf": 1966986, "update2.rpf": 491936}
 _EXECUTABLES = {"gta5", "gta5_be", "gtavlanguageselect", "gtavlauncher", "playgtav",
                 "redistributableuninstaller"}
 _ARCHIVE_NAME = re.compile(r"x64[a-w]\.rpf$")
-_HEADERS = {"имя", "name", "название", "файл", "item", "размер", "size", "тип", "type",
+_HEADERS = {"имя", "ім'я", "ім’я", "name", "название", "файл", "item", "размер", "розмір", "size", "тип", "type",
             "датаизменения", "datemodified"}
 _HIDDEN_EXTENSIONS = {name.rsplit(".", 1)[0]: name for name in KNOWN if name.rfind(".") > 0}
 _EPIC_SDK = re.compile(r"eossdk-win64-shipping-\d+(?:[.,]+\d+){1,3}(?:\.dll)?$")
 # OCR can join some digit groups while keeping the spaces between others.
 _SIZE_NUMBER = r"([0-9]+(?:[ ,.](?:[0-9]{3})+)*)"
-_SIZE = re.compile(rf"{_SIZE_NUMBER}\s*(?:[kк][bбs56в]|ki[bб])", re.I)
+_SIZE_UNIT_PATTERN = r"(?:[kк][bбs56вeе]|ki[bб])"
+_SIZE = re.compile(rf"{_SIZE_NUMBER}\s*{_SIZE_UNIT_PATTERN}", re.I)
 _SIZE_WITH_CLIPPED_UNIT = re.compile(rf"{_SIZE_NUMBER}\s*[kк]?", re.I)
-_SIZE_UNIT = re.compile(r"(?:[kк][bбs56в]|ki[bб])$", re.I)
+_SIZE_UNIT = re.compile(_SIZE_UNIT_PATTERN, re.I)
 _DATE = re.compile(r"^\d{1,2}[./-]?\d{2}[./-]?(?:19|20)\d{2}$")
 _DATE_CANDIDATE = re.compile(r"^\d{1,2}[./-]?\d{2}[./-]?\d{4}$")
 _DATE_HEADERS = {"дата", "date", "aaта", "aaтa", "aata", "aara", "nata", "датаизменения"}
-_SIZE_HEADERS = {"размер", "size", "pa3mep", "paзmep", "pasuep", "puuep"}
-_TYPE_HEADERS = {"тип", "type", "tnn", "tun", "tyn", "tnp"}
+_SIZE_HEADERS = {"размер", "розмір", "size", "pa3mep", "paзmep", "pasuep", "puuep", "p03mip"}
+_TYPE_HEADERS = {"тип", "type", "tnn", "tun", "tyn", "tnp", "thn"}
 _EXTRA_TYPE = re.compile(
     r'["“«]\s*(?:asi|png|jpe?g|bmp|webp|gif)\s*["”»]'
-    r'|\b(?:asi|png|jpe?g|bmp|webp|gif)\s+(?:file|image)\b', re.I
+    r'|\b(?:asi|png|jpe?g|bmp|webp|gif)\s+(?:file|image)\b'
+    r'|\bфайл\s+(?:asi|png|jpe?g|bmp|webp|gif)\b', re.I
 )
-_RESHADE_LOG = re.compile(r"r?eshade\.?[il1]og([0-9]+)$")
-_RESHADE_LOG_TYPE = re.compile(r'["“«]\s*log([0-9ia]+)\s*["”»]', re.I)
-_ASI_TYPE = re.compile(r'["“«]\s*asi\s*["”»]|\basi\s+file\b', re.I)
-_MOD_ENTRIES = {"mods", "d3dcompiler_46e.dll"}
+_RESHADE_LOG = re.compile(r"r?esh[a&•.]de\.?[il1j][o0][g9]([0-9]*)$")
+_RESHADE_KEY = re.compile(r"reshade\.log[0-9]*$")
+_RESHADE_LOG_TYPE = re.compile(r'\blog([0-9ia]*)\b', re.I)
+_ASI_TYPE = re.compile(r'\basi\b', re.I)
+_EXTRA_ENTRIES = {
+    "mods", "dxgi.dll", "d3dcompiler_46e.dll", "launcher.exe", "rockstarsteamhelper.exe",
+    "rockstarxboxhelper.dll", "ucrtbase.dll", "uninstall.exe",
+}
+_API_SET_DLL = re.compile(r"api-ms-win-(?:core|crt)-[a-z][a-z0-9-]*(?:\.dll)?$")
 _ICON_READINGS = {"—", "–", "•", "o", "0", "b", "d", "i", "l", "u"}
 _HOMOGLYPHS = str.maketrans("авсекмортхуАВСЕКМОРТХУ", "abcekmoptxyABCEKMOPTXY")
 _OCR_ALIASES = {
+    "8attieye": "battleye",
+    "battfeye": "battleye",
     "gpuperfapldx11-x64.dll": "gpuperfapidx11-x64.dll",
     "iibcurl.dll": "libcurl.dll",
     "ibtox.dll": "libtox.dll",
@@ -117,8 +127,9 @@ def _key(text: str) -> str:
     key = re.sub(r"\s+", "", text.translate(_HOMOGLYPHS).lower())
     key = re.sub(r"[,·](?=[a-z0-9]+$)", ".", key)
     key = re.sub(r"\.d[il1]{2}$", ".dll", key)
+    key = re.sub(r"^api-rns-win-(?=core-|crt-)", "api-ms-win-", key)
     key = re.sub(r"^(gfsdk)(txaa|shadowlib)", r"\1_\2", key)
-    key = re.sub(r"^gfsdk_txaaalpharesolve(?=[.])", "gfsdk_txaa_alpharesolve", key)
+    key = re.sub(r"^gfsdk_txaa_?alphares[o0][li1]ve(?=\.?win64\b)", "gfsdk_txaa_alpharesolve", key)
     key = re.sub(r"^(gfsdk_(?:txaa(?:_alpharesolve)?|shadowlib))win64\b", r"\1.win64", key)
     key = re.sub(r"^(d3dcsx|d3dcompiler)(46)(?=\.|$)", r"\1_\2", key)
     if key in {"gta5be", "gta5-be"}:
@@ -142,12 +153,8 @@ def _key(text: str) -> str:
     return _OCR_ALIASES.get(key, key)
 
 
-def _is_mod_entry(key: str) -> bool:
-    return key in _MOD_ENTRIES or _is_numbered_reshade_log(key)
-
-
-def _is_numbered_reshade_log(key: str) -> bool:
-    return bool(re.fullmatch(r"reshade\.log[0-9]+", key))
+def _is_extra_entry(key: str) -> bool:
+    return key in _EXTRA_ENTRIES or bool(_RESHADE_KEY.fullmatch(key) or _API_SET_DLL.fullmatch(key))
 
 
 def correct_row_name(row: PhotoRow, name: str) -> PhotoRow:
@@ -194,7 +201,7 @@ def _read_size_cell(words: list[Word], *, clipped_unit: bool = False) -> int | N
         if gap > max(4, min(left.h, right.h) * 1.15) or not re.fullmatch(r"[\d,.]+", left.text):
             break
         start -= 1
-    text = " ".join(word.text for word in words[start:])
+    text = " ".join(" ".join(word.text for word in words[start:]).split())
     match = _SIZE.fullmatch(text)
     if match is None and clipped_unit:
         match = _SIZE_WITH_CLIPPED_UNIT.fullmatch(text)
@@ -211,15 +218,21 @@ def _photo_row(name_words: list[Word], type_words: list[Word], size_words: list[
     name = " ".join(w.text for w in name_words)
     metadata = " ".join(w.text for w in type_words)
     key = _key(name)
-    if not _is_numbered_reshade_log(key) and re.fullmatch(r"r?eshade(?:\.?[il1]og[0-9ilaog]*)?", key):
+    if not re.fullmatch(r"reshade\.log[0-9]+", key) and re.fullmatch(r"r?eshade(?:\.?[il1]og[0-9ilaog]*)?", key):
         log_type = _RESHADE_LOG_TYPE.search(metadata)
         if log_type:
             number = log_type[1].lower().translate(str.maketrans("ia", "14"))
             key = f"reshade.log{number}"
+    # Windows OCR sometimes joins the last two letters of .txt into an 'n'.
+    if key in {"version.tn", "versioninfo.tn"} and re.search(r"\btxt\b", metadata, re.I):
+        key = key.removesuffix(".tn")
     if key.endswith(".asl") and _ASI_TYPE.search(metadata):
         key = key.removesuffix(".asl") + ".asi"
-    if key == "update" and re.search(r"rpf", metadata, re.I):
-        key = "update.rpf"
+    if re.search(r"\brpf\b", metadata, re.I):
+        if key == "update":
+            key = "update.rpf"
+        elif re.fullmatch(r"(?:common|update2?)[.-]rp[ft]", key):
+            key = key[:-4] + ".rpf"
     header = re.sub(r"\s+", "", name.lower())
     if header in _HEADERS or key in _HEADERS or not any(c.isalpha() for c in key):
         return None
@@ -340,6 +353,14 @@ def explorer_table(scans: list[tuple[list[dict], float, float]], width: int,
                 first_date = min(w.y for w in dates if abs(w.x - date_x) <= 1.5 * glyph)
                 fallback = _fit_explorer_table(words, rows, date_x, size_end - 9 * glyph,
                                                first_date - 2 * glyph, glyph, width, units)
+                if fallback is not None:
+                    # The first readable date can be several rows into the list.
+                    top = min((y - .6 * fallback.glyph for row in rows
+                               for x, y, _, _ in (row.rect,)
+                               if abs(x - fallback.name_start) <= fallback.glyph
+                               and (row.key in KNOWN or _is_extra_entry(row.key))),
+                              default=fallback.header_bottom)
+                    fallback = replace(fallback, header_bottom=min(fallback.header_bottom, top))
     return fallback
 
 
@@ -369,7 +390,8 @@ def _fit_explorer_table(words: list[Word], rows: list[PhotoRow], date_x: float, 
                    and w.y - (w.x - name_x) * slope > header_bottom]
         type_x, type_count = _column_start([line[0].x for line in _row_line(between, glyph)], glyph)
         if type_count < 2:
-            type_x = size_x
+            type_x = min((w.x for w in between if re.fullmatch(r"rpf|txt|asi|log\d*", w.text, re.I)),
+                         default=size_x)
     ends = [w.x + w.w for w in units if w.x >= size_x - glyph
             and w.y - (w.x - name_x) * slope > header_bottom]
     size_end = median(ends) + 2.5 * glyph if ends else size_x + 16 * glyph
@@ -491,7 +513,8 @@ def keep_name_column(rows: list[PhotoRow], scans: list[tuple[list[dict], float, 
     if header_bottom is not None:
         return [row for row in rows if left <= row.rect[0] <= right and row.rect[1] > header_bottom]
     return [row for row in rows if left <= row.rect[0] <= right
-            and (row.rect[1] >= top - height or row.key in KNOWN)]
+            and (row.rect[1] >= top - height or row.key in KNOWN or _is_extra_entry(row.key)
+                 or row.extra_type)]
 
 
 def explorer_row_centers(rows: list[PhotoRow]) -> tuple[list[tuple[float, float]], float] | None:
@@ -515,6 +538,23 @@ def explorer_row_centers(rows: list[PhotoRow]) -> tuple[list[tuple[float, float]
                            for i in range(1, count))
         centers.append((x2, y2))
     return centers, pitch
+
+
+def missing_edge_rows(centers: list[tuple[float, float]], pitch: float, table: ExplorerTable,
+                      scans: list[tuple[list[dict], float, float]]) -> list[tuple[float, float]]:
+    """Look for dates on the same grid just beyond the first and last readable names."""
+    dates = [table.row_y(w.x, w.center) for scan in scans for w in _scan_words(*scan)
+             if table.date_start <= w.x < table.date_start + 2 * table.glyph
+             and _DATE_CANDIDATE.fullmatch(w.text)]
+    extra = []
+    for (x, y), step in ((centers[0], -pitch), (centers[-1], pitch)):
+        for i in range(1, 4):
+            expected = y + step * i
+            nearby = [d for d in dates if abs(d - expected) < .25 * pitch and d > table.header_bottom]
+            if not nearby:
+                break
+            extra.append((x, median(nearby)))
+    return extra
 
 
 def _size_values(row: PhotoRow) -> set[int]:
@@ -601,12 +641,14 @@ def merge_rows(primary: list[PhotoRow], secondary: list[PhotoRow]) -> list[Photo
         _, index, other = min(matches, key=lambda match: match[0])
         best = other
         exact_name = row.name.casefold() == row.key
-        specific_archive = other.key == "x64" and _ARCHIVE_NAME.fullmatch(row.key)
+        specific_archive = ((other.key == "x64" and _ARCHIVE_NAME.fullmatch(row.key))
+                            or (other.key == "update" and row.key == "update.rpf"))
         prefer_stock = row.key in KNOWN and (other.key not in KNOWN or specific_archive)
-        prefer_mod = _is_mod_entry(row.key) and other.key not in KNOWN and not _is_mod_entry(other.key)
-        if (row.key == other.key and exact_name) or prefer_stock or prefer_mod:
+        prefer_extra = _is_extra_entry(row.key) and other.key not in KNOWN and not _is_extra_entry(other.key)
+        if (row.key == other.key and exact_name) or prefer_stock or prefer_extra:
             best = row
-        sizes = set().union(*(_size_values(r) for r in (row, other) if r.key == best.key))
+        sizes = set().union(*(_size_values(r) for r in (row, other)
+                              if r.key == best.key or (best.key == "update.rpf" and r.key == "update")))
         confirmed = row.key == other.key or best.confirmed
         merged[index] = _with_sizes(PhotoRow(
             best.name, best.key, best.rect, None,
@@ -622,12 +664,13 @@ def repair_names(rows: list[PhotoRow]) -> list[PhotoRow]:
     def compact(name: str) -> str:
         return re.sub(r"[^a-z0-9]", "", _key(name).removesuffix(".dll"))
 
+    rows = _repair_reshade_sequence(rows)
     variants = [(key, compact(key)) for key in ROOT_FILES]
     log_anchors = [row for row in rows
-                   if _is_numbered_reshade_log(row.key) and row.name.casefold() == row.key]
+                   if _RESHADE_KEY.fullmatch(row.key) and row.name.casefold() == row.key]
     result = []
     for row in rows:
-        if _is_numbered_reshade_log(row.key) and row.name.casefold() != row.key:
+        if _RESHADE_KEY.fullmatch(row.key) and row.name.casefold() != row.key:
             x, y, w, h = row.rect
             # Use neighboring log names to cover the full filename when OCR missed a fragment.
             nearby = [anchor.rect for anchor in log_anchors if len(anchor.key) == len(row.key)
@@ -637,7 +680,7 @@ def repair_names(rows: list[PhotoRow]) -> list[PhotoRow]:
                 right = max(x + w, median(ax + aw for ax, _, aw, _ in nearby))
                 row = replace(row, rect=(left, y, right - left, h))
             row = replace(row, name="ReShade" + row.key.removeprefix("reshade"))
-        if row.key in KNOWN or row.confirmed or _is_mod_entry(row.key) or row.extra_type:
+        if row.key in KNOWN or row.confirmed or _is_extra_entry(row.key) or row.extra_type:
             result.append(row)
             continue
         readings = {compact(name) for name in row.readings}
@@ -655,6 +698,40 @@ def repair_names(rows: list[PhotoRow]) -> list[PhotoRow]:
     return result
 
 
+def _repair_reshade_sequence(rows: list[PhotoRow]) -> list[PhotoRow]:
+    # A damaged name can be recovered between numbered logs from the same
+    # Explorer column, if the intervening rows agree with the numbering.
+    result = list(rows)
+    anchors = [i for i, row in enumerate(rows) if _RESHADE_KEY.fullmatch(row.key)]
+    for start, end in zip(anchors, anchors[1:]):
+        if not 2 <= end - start <= 4:
+            continue
+        first, last = rows[start], rows[end]
+        a = int(first.key.removeprefix("reshade.log") or 0)
+        b = int(last.key.removeprefix("reshade.log") or 0)
+        if abs(b - a) != end - start:
+            continue
+        ax, ay, _, ah = first.rect
+        bx, by, _, bh = last.rect
+        glyph = max(ah, bh)
+        ay, by = ay + ah / 2, by + bh / 2
+        pitch = (by - ay) / (end - start)
+        if abs(bx - ax) > glyph or not 1.4 * glyph <= pitch <= 3.8 * glyph:
+            continue
+        for i in range(start + 1, end):
+            row = rows[i]
+            x, y, _, h = row.rect
+            number = a + (i - start) * (1 if b > a else -1)
+            key = f"reshade.log{number}"
+            if (row.key not in KNOWN and not row.manual and not row.extra_type
+                    and not re.search(r"\.(?:ini|dll|asi|fx|exe|png|txt|rpf)$", row.key)
+                    and abs(x - ax) <= glyph
+                    and abs(y + h / 2 - ay - (i - start) * pitch) <= .25 * pitch
+                    and SequenceMatcher(None, row.key, key).ratio() >= .55):
+                result[i] = replace(row, key=key)
+    return result
+
+
 def detect_folder(rows: list[PhotoRow]) -> str | None:
     names = {row.key for row in rows}
     root = (names & ROOT_FILES) - {"x64"}
@@ -669,6 +746,10 @@ def detect_folder(rows: list[PhotoRow]) -> str | None:
 
 def check_rows(rows: list[PhotoRow], folder: str) -> list[Finding]:
     expected = UPDATE_ENTRIES if folder == "update" else ROOT_FILES
+    if folder == "root" and not any(
+        row.key in {"steam_api64.dll", ".egstore", "eossdk-win64-shipping.dll"} for row in rows
+    ):
+        expected = expected | ROCKSTAR_ROOT_FILES
     findings = []
     for index, row in enumerate(rows):
         if row.key in EXPECTED_KB and row.size_conflicts:
@@ -686,8 +767,8 @@ def check_rows(rows: list[PhotoRow], folder: str) -> list[Finding]:
                     and rows[index - 1].key == "gta5" and row.name.casefold() == "gta5 rf"):
                 findings.append(Finding(row, "Возможно GTA5_BE · окончание имени неразборчиво",
                                         False, "GTA5_BE"))
-            elif ((_is_mod_entry(row.key) or row.extra_type)
-                  and len(row.key) >= 3 and not re.search(r"…|\.{3}", row.name)
+            elif ((_is_extra_entry(row.key) or row.extra_type)
+                  and len(row.key) >= 3 and (not re.search(r"…|\.{3}", row.name) or _API_SET_DLL.fullmatch(row.key))
                   and not damaged_archive and not damaged_launcher):
                 findings.append(Finding(row, "Лишний файл или папка"))
             elif row.doubtful or not row.confirmed or damaged_archive or damaged_launcher:

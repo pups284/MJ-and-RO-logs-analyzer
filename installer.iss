@@ -2,6 +2,22 @@
 #define AppReleaseVersion Trim(FileRead(VersionFile))
 #expr FileClose(VersionFile)
 
+#define BuildDir AddBackslash(SourcePath) + "dist\MajesticLogAnalyzer\"
+#if FileExists(BuildDir + "_internal\version.txt")
+  #define BundledVersionPath BuildDir + "_internal\version.txt"
+#else
+  #define BundledVersionPath BuildDir + "version.txt"
+#endif
+#if !FileExists(BundledVersionPath)
+  #error Missing the bundled version.txt. Run PyInstaller before compiling the installer.
+#endif
+#define BundledVersionFile FileOpen(BundledVersionPath)
+#define BundledVersion Trim(FileRead(BundledVersionFile))
+#expr FileClose(BundledVersionFile)
+#if BundledVersion != AppReleaseVersion
+  #expr Error("PyInstaller build version " + BundledVersion + " does not match version.txt (" + AppReleaseVersion + "). Rebuild with PyInstaller before compiling the installer.")
+#endif
+
 [Setup]
 AppName=Majestic Log Analyzer
 AppVersion={#AppReleaseVersion}

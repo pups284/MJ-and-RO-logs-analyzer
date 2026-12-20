@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import re
 
+from .normalization import detect_log_type
+
 _RE_PLATFORM = re.compile(r"(?:gtaPlatform|derivedPlatform):\s*'([^']+)'")
 _RE_GTA_PATH = re.compile(r"gtaPath:\s*'([^']+)'")
 
@@ -65,10 +67,10 @@ def extract_client_metadata(content: str) -> dict:
 
 
 def extract_metadata(file_name: str, content: str) -> dict:
-    n = file_name.lower()
-    if n.startswith("main"):
+    kind = detect_log_type(file_name)
+    if kind == "main":
         return extract_main_metadata(content)
-    if n.startswith("client"):
+    if kind == "client":
         return extract_client_metadata(content)
     return {}
 

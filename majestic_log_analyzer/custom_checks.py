@@ -69,26 +69,24 @@ def check_duplicate_count(content: str, lower: str, rule: Rule):
         proj_note = "  (проект: Majestic RP)"
 
     idx = lower.find(pattern)
-    if idx < 0:
-        idx = 0
 
     header = (
         f"Найдено вхождений «{rule.count_pattern}»: {count}\n"
         f"Ожидаемые значения: {', '.join(str(x) for x in expected)}"
         f"{proj_note}"
     )
-    if idx > 0:
+    if idx >= 0:
         ctx = header + "\n\n" + extract_context(content, idx, len(pattern))
     else:
         ctx = header
     sig = f"dupcount:{count}"
-    return ctx, sig, idx, len(pattern)
+    return ctx, sig, max(0, idx), len(pattern) if idx >= 0 else 0
 
 def check_sys_fileload_detail(content: str, lower: str, rule: Rule):
     rx = re.compile(r"err_sys_fileload\s*,\s*\S[^\n]*", re.I)
 
     last_match = None
-    for m in rx.finditer(lower):
+    for m in rx.finditer(content):
         last_match = m
     if last_match is None:
         return None
