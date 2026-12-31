@@ -18,9 +18,10 @@ from PySide6.QtWidgets import (
 from ..bridge import IMAGE_EXTENSIONS, MAX_FILE_BYTES, attachment_name, is_image_name
 from ..gta_photos import (
     KNOWN, ExplorerTable, PhotoRow, check_rows, confirm_names, correct_row_name, detect_folder,
-    explorer_row_centers, explorer_table, explorer_table_crop, identify_hidden_update,
+    explorer_list_columns, explorer_row_centers, explorer_table, explorer_table_crop, explorer_tile_grid,
+    identify_hidden_update,
     keep_name_column, merge_rows, missing_edge_rows, name_crop,
-    read_rows, recover_sizes, remove_icon_duplicates, repair_names, size_crop,
+    read_rows, read_tile_rows, recover_sizes, remove_icon_duplicates, repair_names, size_crop,
 )
 from ..style import SPACE
 from ..windows_ocr import recognize_text
@@ -77,12 +78,13 @@ def _smooth_names(image: QImage, factor: float) -> QImage:
 
 def _scan_name_strips(image: QImage, left: int, right: int, rows: list[PhotoRow], work: Path,
                       table: ExplorerTable | None,
-                      scans: list[tuple[list[dict], float, float]]) -> list[PhotoRow]:
+                      scans: list[tuple[list[dict], float, float]],
+                      list_grid: tuple[list[tuple[float, float]], float] | None = None) -> list[PhotoRow]:
     if not rows:
         return []
     height = median(row.rect[3] for row in rows)
     centers = [(x, y + h / 2) for x, y, _, h in (row.rect for row in rows)]
-    grid = explorer_row_centers(rows)
+    grid = list_grid or explorer_row_centers(rows)
     pitch = grid[1] if grid else 2.4 * height
     targets = [center for i, (row, center) in enumerate(zip(rows, centers))
                if row.doubtful or (row.key not in KNOWN and not row.confirmed)
@@ -266,21 +268,8 @@ class _ReadPhoto(QRunnable):
                     return read_rows(words, sx, sy, table=table), (words, sx, sy), recognized.angle
 
                 source = image
-                if image.width() > _OCR_EDGE and image.width() > image.height() * 1.5:
-                    width = min(_OCR_EDGE, max(1800, image.height()))
-                    detail = image.copy(0, 0, width, image.height())
-                    detail_rows, detail_scan, detail_angle = scan(
-                        detail, min(_OCR_EDGE, max(detail.width(), detail.height()))
-                    )
-                    if detect_folder(detail_rows) and (
-                        len(detail_rows) >= 2 or any(row.size_kb is not None for row in detail_rows)
-                    ):
-                        source = detail
-                edge = max(source.width(), source.height())
-                if source is image:
-                    original, first_scan, angle = scan(source, min(edge, _OCR_EDGE))
-                else:
-                    original, first_scan, angle = detail_rows, detail_scan, detail_angle
+                edge = max(image.width(), image.height())
+                original, first_scan, angle = scan(source, min(edge, _OCR_EDGE))
                 initial_aligned = None
                 if .5 <= abs(angle) <= 15:
                     transform = QTransform().rotate(-angle)
@@ -307,62 +296,94 @@ class _ReadPhoto(QRunnable):
                 alternate_rows, second_scan, _ = scan(source, alternate)
                 result.rows = merge_rows(original, alternate_rows)
                 scans = [first_scan, second_scan]
-                table_top = None
-                layout = explorer_table(scans, image.width(), result.rows)
-                if layout is not None:
-                    table_rows = merge_rows(read_rows(*first_scan, table=layout),
-                                            read_rows(*second_scan, table=layout))
-                    table_rows = identify_hidden_update(table_rows)
-                    if detect_folder(table_rows):
-                        result.rows = table_rows
-                    else:
-                        layout = None
-                if initial_aligned is not None:
-                    scans.append(initial_aligned)
-                if layout is None and (not detect_folder(result.rows)
-                                       or sum(row.key in KNOWN for row in result.rows) < 3):
-                    table = explorer_table_crop(scans, image.width(), image.height())
-                    if table:
-                        left, top, width, height, header_bottom = table
-                        detail = image.copy(left, top, width, height)
-                        rows, focused_scan, _ = scan(detail, 2000, left, top)
-                        other_rows, other_scan, _ = scan(detail, 1750, left, top)
-                        focused = identify_hidden_update(merge_rows(rows, other_rows))
-                        if detect_folder(focused):
-                            result.rows = focused
-                            table_top = header_bottom
-                            scans = [focused_scan, other_scan, *scans]
-                if layout is None:
-                    crop = name_crop(result.rows, scans, image.width())
+                columns = explorer_list_columns(scans)
+                if columns:
+                    tiles = explorer_tile_grid(scans, columns)
+
+                    def read_column(ocr_scan, column):
+                        if tiles is not None:
+                            return read_tile_rows(*ocr_scan, column=column, grid=tiles)
+                        return read_rows(*ocr_scan, table=column)
+
+                    result.rows = []
+                    initial_rows = [merge_rows(read_column(first_scan, column),
+                                               read_column(second_scan, column))
+                                    for column in columns]
+                    grids = [] if tiles else [grid for rows in initial_rows if (grid := explorer_row_centers(rows))]
+                    for column, rows in zip(columns, initial_rows):
+                        left = max(0, round(column.name_start - column.glyph))
+                        top = max(0, round(column.header_bottom))
+                        right = min(image.width(), round(column.date_start))
+                        detail = image.copy(left, top, right - left, image.height() - top)
+                        _, focused, _ = scan(detail, min(_OCR_EDGE, detail.height() * 4), left, top)
+                        rows = merge_rows(rows, read_column(focused, column))
+                        if tiles is None:
+                            grid = None
+                            if grids and rows:
+                                points, pitch = max(grids, key=lambda grid: len(grid[0]))
+                                first_y, last_y = rows[0].rect[1], rows[-1].rect[1] + column.glyph
+                                grid = ([(column.name_start, y) for _, y in points if first_y <= y <= last_y], pitch)
+                            strips = _scan_name_strips(image, left, right, rows, work, column, [], grid)
+                            rows = merge_rows(rows, strips)
+                        rows = repair_names(rows)
+                        result.rows.extend(confirm_names(rows, [*scans, focused]))
                 else:
-                    crop = (max(0, round(layout.name_start - .85 * layout.glyph)),
-                            round(layout.date_start))
-                if crop and crop[1] > crop[0]:
-                    left, right = crop
-                    result.rows = keep_name_column(result.rows, scans, right, table_top, table=layout)
-                    strips = _scan_name_strips(image, left, right, result.rows, work, layout, scans)
-                    result.rows = merge_rows(result.rows, strips)
-                    result.rows = identify_hidden_update(repair_names(remove_icon_duplicates(result.rows)))
+                    table_top = None
+                    layout = explorer_table(scans, image.width(), result.rows)
+                    if layout is not None:
+                        table_rows = merge_rows(read_rows(*first_scan, table=layout),
+                                                read_rows(*second_scan, table=layout))
+                        table_rows = identify_hidden_update(table_rows)
+                        if detect_folder(table_rows):
+                            result.rows = table_rows
+                        else:
+                            layout = None
+                    if initial_aligned is not None:
+                        scans.append(initial_aligned)
+                    if layout is None and (not detect_folder(result.rows)
+                                           or sum(row.key in KNOWN for row in result.rows) < 3):
+                        table = explorer_table_crop(scans, image.width(), image.height())
+                        if table:
+                            left, top, width, height, header_bottom = table
+                            detail = image.copy(left, top, width, height)
+                            rows, focused_scan, _ = scan(detail, 2000, left, top)
+                            other_rows, other_scan, _ = scan(detail, 1750, left, top)
+                            focused = identify_hidden_update(merge_rows(rows, other_rows))
+                            if detect_folder(focused):
+                                result.rows = focused
+                                table_top = header_bottom
+                                scans = [focused_scan, other_scan, *scans]
                     if layout is None:
-                        layout = explorer_table(scans, image.width(), result.rows)
-                    result.rows = recover_sizes(result.rows, scans, right, table=layout)
-                    for i, row in enumerate(result.rows):
-                        size_box = size_crop(row, scans, right, image.width(), image.height(), table=layout)
-                        if size_box is None:
-                            continue
-                        x, y, width, height = size_box
-                        cell = image.copy(x, y, width, height)
-                        size_scans = []
-                        for scale in (3, 2):
-                            edge = min(_OCR_EDGE, max(width, height) * scale)
-                            _, numeric_scan, _ = scan(cell, edge, x, y, contrast=True)
-                            size_scans.append(numeric_scan)
-                        result.rows[i], = recover_sizes([row], size_scans, right, table=layout, isolated=True)
-                result.rows = keep_name_column(
-                    result.rows, scans, crop[1] if crop else None, table_top, table=layout
-                )
-                if layout is not None or table_top is not None:
-                    result.rows = confirm_names(result.rows, scans)
+                        crop = name_crop(result.rows, scans, image.width())
+                    else:
+                        crop = (max(0, round(layout.name_start - .85 * layout.glyph)),
+                                round(layout.date_start))
+                    if crop and crop[1] > crop[0]:
+                        left, right = crop
+                        result.rows = keep_name_column(result.rows, scans, right, table_top, table=layout)
+                        strips = _scan_name_strips(image, left, right, result.rows, work, layout, scans)
+                        result.rows = merge_rows(result.rows, strips)
+                        result.rows = identify_hidden_update(repair_names(remove_icon_duplicates(result.rows)))
+                        if layout is None:
+                            layout = explorer_table(scans, image.width(), result.rows)
+                        result.rows = recover_sizes(result.rows, scans, right, table=layout)
+                        for i, row in enumerate(result.rows):
+                            size_box = size_crop(row, scans, right, image.width(), image.height(), table=layout)
+                            if size_box is None:
+                                continue
+                            x, y, width, height = size_box
+                            cell = image.copy(x, y, width, height)
+                            size_scans = []
+                            for scale in (3, 2):
+                                edge = min(_OCR_EDGE, max(width, height) * scale)
+                                _, numeric_scan, _ = scan(cell, edge, x, y, contrast=True)
+                                size_scans.append(numeric_scan)
+                            result.rows[i], = recover_sizes([row], size_scans, right, table=layout, isolated=True)
+                    result.rows = keep_name_column(
+                        result.rows, scans, crop[1] if crop else None, table_top, table=layout
+                    )
+                    if layout is not None or table_top is not None:
+                        result.rows = confirm_names(result.rows, scans)
                 if to_original is not None:
                     for i, row in enumerate(result.rows):
                         rect = to_original.mapRect(QRectF(*row.rect))

@@ -4,6 +4,7 @@ import re
 from bisect import bisect_left
 from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
+from math import floor
 from statistics import median
 
 
@@ -51,13 +52,17 @@ _ASI_TYPE = re.compile(r'\basi\b', re.I)
 _EXTRA_ENTRIES = {
     "mods", "dxgi.dll", "d3dcompiler_46e.dll", "launcher.exe", "rockstarsteamhelper.exe",
     "rockstarxboxhelper.dll", "ucrtbase.dll", "uninstall.exe",
+    "enbseries", "shaderinput", "enbseries.ini", "enblocal.ini",
+    "openiv.asi", "opencamerav.asi", "dinput8.dll",
 }
 _API_SET_DLL = re.compile(r"api-ms-win-(?:core|crt)-[a-z][a-z0-9-]*(?:\.dll)?$")
+_TILE_DETAIL = re.compile(r'["“«]?(?:rpf|vdf|asi|rgl)["”»]?|\d+(?:\.\d+){2,3}', re.I)
 _ICON_READINGS = {"—", "–", "•", "o", "0", "b", "d", "i", "l", "u"}
 _HOMOGLYPHS = str.maketrans("авсекмортхуАВСЕКМОРТХУ", "abcekmoptxyABCEKMOPTXY")
 _OCR_ALIASES = {
     "8attieye": "battleye",
     "battfeye": "battleye",
+    "gta58e.exe": "gta5_be",
     "gpuperfapldx11-x64.dll": "gpuperfapidx11-x64.dll",
     "iibcurl.dll": "libcurl.dll",
     "ibtox.dll": "libtox.dll",
@@ -67,6 +72,14 @@ _OCR_ALIASES = {
 }
 _OCR_ALIASES |= {name.removesuffix(".dll"): target for name, target in _OCR_ALIASES.items()}
 _OCR_ALIASES.update({"reshade.iog": "reshade.log", "reshade.1og": "reshade.log"})
+_OCR_ALIASES.update({
+    "enbsete": "enbseries", "shadennput": "shaderinput",
+    "enbseies.ini": "enbseries.ini", "enbseiz.ini": "enbseries.ini",
+    "enblocal.•n•": "enblocal.ini", "opencamerav•si": "opencamerav.asi",
+    "redistributable": "redistributables",
+    "titie.rgl": "title.rgl",
+    "d.nput&dll": "dinput8.dll", "dunput&dll": "dinput8.dll",
+})
 
 
 @dataclass(frozen=True)
@@ -99,6 +112,19 @@ class ExplorerTable:
     def contains_name(self, x: float, y: float) -> bool:
         return (self.name_start - .85 * self.glyph <= x < self.date_start
                 and self.row_y(x, y) > self.header_bottom)
+
+
+@dataclass(frozen=True)
+class ExplorerTileGrid:
+    origin: float
+    pitch: float
+    glyph: float
+
+    def slot(self, y: float) -> int:
+        return floor((y - self.origin + .93 * self.glyph) / self.pitch)
+
+    def offset(self, y: float) -> float:
+        return y - self.origin - self.slot(y) * self.pitch
 
 
 @dataclass(frozen=True)
@@ -242,7 +268,8 @@ def _photo_row(name_words: list[Word], type_words: list[Word], size_words: list[
     left, top = name_words[0].x, min(w.y for w in name_words)
     right = max(w.x + w.w for w in name_words)
     bottom = max(w.y + w.h for w in name_words)
-    return PhotoRow(name, key, (left, top, right - left, bottom - top), size_kb,
+    display_name = key if key in _EXTRA_ENTRIES and name.casefold() != key else name
+    return PhotoRow(display_name, key, (left, top, right - left, bottom - top), size_kb,
                     "…" in name or "..." in name, extra_type=bool(_EXTRA_TYPE.search(metadata)))
 
 
@@ -324,6 +351,99 @@ def _column_start(positions: list[float], glyph: float) -> tuple[float, int]:
     cluster = max(([x for x in positions if abs(x - start) <= .85 * glyph] for start in positions),
                   key=len)
     return median(cluster), len(cluster)
+
+
+def explorer_list_columns(scans: list[tuple[list[dict], float, float]]) -> list[ExplorerTable]:
+    words = [word for scan in scans for word in _scan_words(*scan)]
+    if not words:
+        return []
+    glyph = median(word.h for word in words)
+    anchors = [word for word in words if _key(word.text) in KNOWN or _is_extra_entry(_key(word.text))]
+    columns = []
+    while anchors:
+        left, _ = _column_start([word.x for word in anchors], glyph)
+        near = [word for word in anchors if abs(word.x - left) <= glyph]
+        anchors = [word for word in anchors if abs(word.x - left) > glyph]
+        if len(_row_line(near, glyph)) >= 3:
+            columns.append((left, near))
+    columns.sort(key=lambda col: col[0])
+    if len(columns) < 2:
+        return []
+    for (left, first), (right, second) in zip(columns, columns[1:]):
+        if right - left < 6 * glyph:
+            return []
+        aligned = [word for word in first if any(abs(word.center - other.center) <= .65 * glyph for other in second)]
+        if len(_row_line(aligned, glyph)) < 2:
+            return []
+    top = min(word.y for _, entries in columns for word in entries) - glyph
+    layouts = []
+    for i, (left, _) in enumerate(columns):
+        pitch = columns[i + 1][0] - left if i + 1 < len(columns) else left - columns[i - 1][0]
+        right = left + pitch - 1.5 * glyph
+        layouts.append(ExplorerTable(left, right, right, right, right, top, glyph))
+    return layouts
+
+
+def explorer_tile_grid(scans: list[tuple[list[dict], float, float]],
+                       columns: list[ExplorerTable]) -> ExplorerTileGrid | None:
+    glyph = columns[0].glyph
+    words = [word for scan in scans for word in _scan_words(*scan)]
+    anchors = [word for word in words if _key(word.text) in KNOWN or _is_extra_entry(_key(word.text))]
+    centers = []
+    gaps = []
+    details = []
+    for column in columns:
+        entries = [word for word in anchors if column.contains_name(word.x, word.y)
+                   and abs(word.x - column.name_start) <= glyph]
+        ys = [median(w.center for w in line) for line in _row_line(entries, glyph)]
+        centers.extend(ys)
+        gaps.extend(b - a for a, b in zip(ys, ys[1:]) if 3.4 * glyph <= b - a <= 9 * glyph)
+        details.append([w.center for w in words if column.contains_name(w.x, w.y)
+                        and _TILE_DETAIL.fullmatch(w.text)])
+    pitch, votes = _column_start(gaps, glyph)
+    if votes < 3:
+        return None
+
+    def distance(y: float, start: float) -> float:
+        return (y - start + pitch / 2) % pitch - pitch / 2
+
+    start = max(centers, key=lambda y: sum(abs(distance(other, y)) <= .86 * glyph for other in centers))
+    offsets = [distance(y, start) for y in centers if abs(distance(y, start)) <= .86 * glyph]
+    if len(offsets) < len(centers) * .65:
+        return None
+    grid = ExplorerTileGrid(start + median(offsets), pitch, glyph)
+    # A compact multi-column list can share the same spacing, but has no file details.
+    decorated = sum(len({grid.slot(y) for y in ys if 1.15 * glyph <= grid.offset(y) <= pitch - glyph})
+                    for ys in details)
+    return grid if decorated >= 3 else None
+
+
+def read_tile_rows(raw_words: list[dict], sx: float, sy: float, *,
+                   column: ExplorerTable, grid: ExplorerTileGrid) -> list[PhotoRow]:
+    cells: dict[int, list[Word]] = {}
+    for word in _scan_words(raw_words, sx, sy):
+        if column.contains_name(word.x, word.y):
+            cells.setdefault(grid.slot(word.center), []).append(word)
+    rows = []
+    for _, words in sorted(cells.items()):
+        lines = _row_line(words, grid.glyph)
+        name = lines[0]
+        if (grid.offset(name[0].center) > 1.05 * grid.glyph
+                or name[0].x > column.name_start + 1.4 * grid.glyph):
+            continue
+        details = lines[1:]
+        # A long filename itself can wrap onto the next line.
+        key = _key(" ".join(w.text for w in name))
+        if details and key not in KNOWN:
+            continued = name + details[0]
+            if _key("".join(w.text for w in continued)) in KNOWN:
+                name, details = continued, details[1:]
+        metadata = [w for line in details for w in line]
+        size = next((line for line in details if _read_size_cell(line) is not None), [])
+        row = _photo_row(name, metadata, size)
+        if row is not None:
+            rows.append(row)
+    return rows
 
 
 def explorer_table(scans: list[tuple[list[dict], float, float]], width: int,
@@ -759,9 +879,10 @@ def check_rows(rows: list[PhotoRow], folder: str) -> list[Finding]:
             if row.manual:
                 findings.append(Finding(row, "Лишний файл или папка"))
                 continue
-            damaged_archive = (len(row.key) <= 10
+            damaged_archive = ((row.key.endswith(".rpf") and len(row.key.split(".")[0]) <= 2)
+                               or (len(row.key) <= 10
                                and re.match(r"[x18*]64.*(?:\.r|rpa?p?f)", row.key)
-                               and not re.fullmatch(r"x64[a-z]\.rpf", row.key))
+                               and not re.fullmatch(r"x64[a-z]\.rpf", row.key)))
             damaged_launcher = re.match(r"^gta5[ _]*[a-z]{1,2}$", row.name.strip(), re.I)
             if (folder == "root" and row.key == "gta5rf" and index > 0
                     and rows[index - 1].key == "gta5" and row.name.casefold() == "gta5 rf"):

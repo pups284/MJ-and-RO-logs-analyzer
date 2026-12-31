@@ -2,7 +2,7 @@ import unittest
 
 from majestic_log_analyzer.gta_photos import (
     ExplorerTable, check_rows, detect_folder, explorer_table, merge_rows, read_rows, recover_sizes,
-    keep_name_column, repair_names, size_crop,
+    explorer_list_columns, explorer_tile_grid, keep_name_column, read_tile_rows, repair_names, size_crop,
 )
 
 
@@ -15,6 +15,50 @@ def marked(rows):
 
 
 class ExplorerTableTests(unittest.TestCase):
+    def test_explorer_list_checks_every_column_on_the_same_row(self):
+        names = [
+            ("BattlEye", "enbseries", "shaderinput"),
+            ("update", "x64", "Redistributables"),
+            ("GTA5.exe", "GTAVLauncher.exe", "opusenc.dll"),
+            ("dinput8.dll", "enbseries.ini", "OpenIV.asi"),
+        ]
+        words = [word(name, 100 + 180 * x, 20 + 24 * y)
+                 for y, line in enumerate(names) for x, name in enumerate(line)]
+        tables = explorer_list_columns([(words, 1, 1)])
+        self.assertEqual(len(tables), 3)
+        self.assertIsNone(explorer_tile_grid([(words, 1, 1)], tables))
+        rows = [row for table in tables for row in read_rows(words, table=table)]
+        self.assertEqual(len(rows), 12)
+        self.assertEqual(marked(rows), {"dinput8.dll", "enbseries", "shaderinput",
+                                        "enbseries.ini", "openiv.asi"})
+
+    def test_explorer_tiles_read_only_filenames_and_attach_details(self):
+        names = [
+            ("BattlEye", "mods", "x64"),
+            ("common.rpf", "dinput8.dll", "bink2w64.dll"),
+            ("x64a.rpf", "GTA5.exe", "OpenIV.asi"),
+            ("GTAVLauncher.exe", "libcurl.dll", "x64b.rpf"),
+        ]
+        words = [word(name, 100 + 180 * x, 20 + 56 * y)
+                 for y, line in enumerate(names) for x, name in enumerate(line)]
+        words.extend([
+            word('"RPF"', 100, 92), word("27 056 КБ", 100, 108),
+            word("1.0.0.1", 280, 92), word("GTA V asi plugin loader", 280, 108),
+            word("1.999.4.0", 460, 92), word("RAD Video Tools", 460, 108),
+            word("Grand Theft Auto V", 280, 148), word("Rockstar Games", 280, 164),
+            word('"RPF"', 100, 148), word("981 МБ", 100, 164),
+            word('"RPF"', 460, 260), word("1,59 ГБ", 460, 276),  # Missing filename.
+        ])
+        scan = (words, 1, 1)
+        columns = explorer_list_columns([scan])
+        self.assertEqual(len(columns), 3)
+        grid = explorer_tile_grid([scan], columns)
+        self.assertIsNotNone(grid)
+        rows = [row for column in columns for row in read_tile_rows(*scan, column=column, grid=grid)]
+        self.assertEqual(len(rows), 12)
+        self.assertEqual(marked(rows), {"mods", "dinput8.dll", "openiv.asi"})
+        self.assertEqual(next(row.size_kb for row in rows if row.key == "common.rpf"), 27056)
+
     def test_ukrainian_headers_and_stock_names_with_ocr_damage(self):
         words = [
             word("Ім’я", 100, 8), word("Дата", 280, 8), word("Тип", 420, 8), word("Розмір", 540, 8),
